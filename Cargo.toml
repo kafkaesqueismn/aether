@@ -2,6 +2,7 @@
 name = "aether"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Gesture-controlled spatial computing: webcam hands, GPU particles, real gravity"
 
 [dependencies]

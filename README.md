@@ -140,3 +140,7 @@ Everything runs locally. Pictures and landmarks travel over a pipe between two p
 ## Credits
 
 Map data: [Natural Earth](https://www.naturalearthdata.com), public domain. Hand and face models and face mesh layout: MediaPipe (Apache 2.0). Objects: D-FINE (Apache 2.0) and OpenAI CLIP (MIT). Test landmarks come from MediaPipe's sample photos. Font: JetBrains Mono (OFL), Nerd Fonts build.
+
+## Licence
+
+The code is under the [MIT licence](LICENSE). The font, the map data and the models that `setup.sh` downloads keep their own licences, see above.
