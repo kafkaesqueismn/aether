@@ -15,6 +15,8 @@ fetch hand_landmarker.task $google/hand_landmarker/hand_landmarker/float16/1/han
     fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1
 fetch face_landmarker.task $google/face_landmarker/face_landmarker/float16/1/face_landmarker.task \
     64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
+fetch person.tflite $google/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite \
+    c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0
 fetch objects.onnx $hf/onnx-community/dfine_s_obj365-ONNX/resolve/a61e4cdfe4f9d3188a305d91e37dbf38688ffbb8/onnx/model.onnx \
     372feaa33ac6ba67d7df8589628f6abc395b3c6981c4edc70dfcfe2949751120
 fetch clip.onnx $hf/Xenova/clip-vit-base-patch32/resolve/6b7c523703ae26e39be4b03774966f8571c7f523/onnx/vision_model_quantized.onnx \

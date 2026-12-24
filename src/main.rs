@@ -2,6 +2,7 @@ mod core;
 mod gesture;
 mod gpu;
 mod hud;
+mod settings;
 mod spatial;
 mod telemetry;
 mod tracker;
@@ -48,7 +49,7 @@ struct Args {
     source: Option<String>,
     camera: bool,
     demo: bool,
-    particles: u32,
+    particles: Option<u32>,
     preset: Preset,
     vision: bool,
     colour: bool,
@@ -70,7 +71,7 @@ impl Args {
             source: None,
             camera: true,
             demo: false,
-            particles: 1 << 18,
+            particles: None,
             preset: Preset::Orbit,
             vision: false,
             colour: false,
@@ -95,7 +96,8 @@ impl Args {
                 "--demo" => a.demo = true,
                 "--particles" => {
                     let v = value()?;
-                    a.particles = v.parse().map_err(|_| bad(&v))?;
+                    let n: u32 = v.parse().map_err(|_| bad(&v))?;
+                    a.particles = Some(n.clamp(core::MIN_PARTICLES, core::MAX_PARTICLES));
                 }
                 "--preset" => {
                     let v = value()?;
@@ -128,7 +130,6 @@ impl Args {
                 _ => return Err(format!("{HELP}\n\nunknown option {flag}")),
             }
         }
-        a.particles = a.particles.clamp(core::MIN_PARTICLES, core::MAX_PARTICLES);
         Ok(a)
     }
 
@@ -137,7 +138,7 @@ impl Args {
     }
 
     fn core(&self, device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, now: f64) -> Core {
-        let mut c = Core::new(device, queue, format, self.particles, now);
+        let mut c = Core::new(device, queue, format, self.particles.unwrap_or(1 << 18), now);
         c.options.portrait = self.portrait;
         c.options.showcase = self.showcase;
         c.options.vectors = self.vectors;
@@ -217,7 +218,9 @@ fn offscreen(args: &Args) -> Result<(Core, wgpu::Texture, String), Box<dyn Error
 }
 
 fn headless_input(size: (u32, u32), t: f64) -> egui::RawInput {
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0 as f32, size.1 as f32));
+    // in points: the interface is scaled to the height, see `Core::frame`
+    let size = egui::vec2(size.0 as f32, size.1 as f32) / core::zoom(size.1);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
     egui::RawInput { screen_rect: Some(screen), time: Some(t), ..Default::default() }
 }
 
@@ -321,6 +324,8 @@ struct State {
     camera_note: String,
     started: f64,
     last: f64,
+    /// The settings as last written, and when that was checked.
+    saved: (String, f64),
     mouse: Vec2,
     button: Option<Pose>,
 }
@@ -350,7 +355,16 @@ impl State {
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
         let now = unix_time();
-        let core = args.core(device, queue, config.format, now);
+        let mut core = args.core(device, queue, config.format, now);
+        if let Some(text) = settings::path().and_then(|p| std::fs::read_to_string(p).ok()) {
+            settings::read(&mut core, &text);
+            // what was asked for on the command line wins
+            core.options.vectors |= args.vectors;
+            core.options.greyscale &= !args.colour;
+            core.spatial.wire |= args.wire;
+            args.particles.into_iter().for_each(|n| core.set_particles(n));
+        }
+        let saved = (settings::write(&mut core), now);
         let input = egui_winit::State::new(core.ctx.clone(), egui::ViewportId::ROOT, &window, None, None, None);
         let mut s = State {
             window,
@@ -363,6 +377,7 @@ impl State {
             camera_note: "camera off".into(),
             started: now,
             last: now,
+            saved,
             mouse: Vec2::ZERO,
             button: None,
         };
@@ -370,6 +385,16 @@ impl State {
             s.toggle_camera(args.source());
         }
         Ok(s)
+    }
+
+    fn save(&mut self) {
+        let text = settings::write(&mut self.core);
+        if text != self.saved.0 {
+            if let Some(Err(e)) = settings::path().map(|p| settings::store(&p, &text)) {
+                eprintln!("settings not saved: {e}");
+            }
+            self.saved.0 = text;
+        }
     }
 
     fn toggle_camera(&mut self, source: &str) {
@@ -393,6 +418,10 @@ impl State {
         let now = unix_time();
         let dt = (now - self.last).max(1e-4);
         self.last = now;
+        if now - self.saved.1 > 1.0 {
+            self.saved.1 = now;
+            self.save();
+        }
         let news = match &mut self.tracker {
             Some(t) => {
                 t.ask(self.core.wanted());
@@ -473,6 +502,12 @@ impl ApplicationHandler for App {
                     events.exit();
                 }
             }
+        }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(s) = &mut self.state {
+            s.save();
         }
     }
 

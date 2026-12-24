@@ -125,6 +125,13 @@ pub struct Core {
     last_hands: f64,
     start: f64,
     slow: f32,
+    /// The particle count asked for, whatever `auto_quality` made of it.
+    pub chosen: u32,
+}
+
+/// Size of the interface for a picture this high.
+pub fn zoom(height: u32) -> f32 {
+    (height as f32 / 1080.0).clamp(0.5, 3.0)
 }
 
 /// The nine-by-sixteen or full rectangle inside a window.
@@ -197,6 +204,7 @@ impl Core {
             last_hands: now,
             start: now,
             slow: 0.0,
+            chosen: particles,
         }
     }
 
@@ -301,6 +309,7 @@ impl Core {
 
     pub fn set_particles(&mut self, n: u32) {
         let n = n.clamp(MIN_PARTICLES, MAX_PARTICLES);
+        self.chosen = n;
         if n != self.gpu.count {
             self.load(n);
             match self.stage {
@@ -338,6 +347,8 @@ impl Core {
         self.last_hands = now;
         match self.gestures.update(frame.captured, &frame.hands) {
             Some(Event::Reset) => self.reset(),
+            // vision has one scene, so there it changes the look
+            Some(Event::Flick) if self.vision() => self.options.greyscale ^= true,
             Some(Event::Flick) => self.step_scene(1),
             Some(Event::Swipe(by)) => self.turn(by),
             None => {}
@@ -381,7 +392,7 @@ impl Core {
         };
         let lines = self.lines();
 
-        self.ctx.set_zoom_factor((at[3] as f32 / 1080.0).clamp(0.5, 3.0));
+        self.ctx.set_zoom_factor(zoom(at[3]));
         let mut full = self.ctx.clone().run_ui(input, |ui| crate::hud::draw(self, ui.ctx(), at));
 
         let show = self.options.showcase;
@@ -467,7 +478,9 @@ impl Core {
         self.slow = if (1.0 / 45.0..0.2).contains(&dt) { self.slow + dt } else { (self.slow - dt).max(0.0) };
         if self.options.auto_quality && self.slow > 3.0 {
             self.slow = 0.0;
+            let chosen = self.chosen;
             self.set_particles(self.gpu.count / 2);
+            self.chosen = chosen;
         }
     }
 
@@ -1022,8 +1035,13 @@ mod tests {
 
     #[test]
     fn objects_must_be_seen_repeatedly() {
-        let thing =
-            |name: &str, score, x: f32| Seen { name: name.into(), score, min: vec2(x, 0.2), max: vec2(x + 0.2, 0.6) };
+        let thing = |name: &str, score, x: f32| Seen {
+            name: name.into(),
+            about: String::new(),
+            score,
+            min: vec2(x, 0.2),
+            max: vec2(x + 0.2, 0.6),
+        };
         let names = |s: &Sight| s.targets.1.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
         let mut s = Sight::default();
         for i in 0..20 {
@@ -1047,7 +1065,13 @@ mod tests {
 
     #[test]
     fn outlines_glide_and_are_forgotten() {
-        let cup = |x: f32| Seen { name: "cup".into(), score: 0.9, min: vec2(x, 0.2), max: vec2(x + 0.1, 0.4) };
+        let cup = |x: f32| Seen {
+            name: "cup".into(),
+            about: String::new(),
+            score: 0.9,
+            min: vec2(x, 0.2),
+            max: vec2(x + 0.1, 0.4),
+        };
         let mut s = Sight { targets: (vec![], vec![cup(0.2)]), heard: [0.0, 1.0, 0.0], ..Default::default() };
         s.glide(1.0, 0.016, OBJECTS);
         s.targets.1 = vec![cup(0.25)];
@@ -1147,6 +1171,20 @@ mod tests {
         core.reset();
         assert_eq!((core.spatial.scale, core.spatial.position), (1.0, Vec3::ZERO));
         core.set_preset(Preset::Orbit);
+
+        // settings survive a round trip, nonsense is ignored and numbers stay in range
+        (core.options.greyscale, core.options.bloom) = (false, 1.25);
+        core.gestures.tuning.swipe_distance = 0.4;
+        let text = crate::settings::write(&mut core);
+        core.options.greyscale = true;
+        crate::settings::read(&mut core, "bloom 0.1\nstrength 99\ntrail NaN\ngreyscale maybe\nwhat\n");
+        assert_eq!((core.options.bloom, core.options.strength, core.options.trail), (0.1, 3.0, 0.16));
+        assert!(core.options.greyscale);
+        crate::settings::read(&mut core, &text);
+        assert_eq!(crate::settings::write(&mut core), text);
+        assert!(!core.options.greyscale && core.options.bloom == 1.25);
+
+        core.options.greyscale = true;
 
         // swipes go round the modes and come back to the same scene; detectors run only in vision
         let stops = [1, 2, 3].map(|_| {

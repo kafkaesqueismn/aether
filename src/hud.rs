@@ -224,6 +224,10 @@ fn perception(
             let line = format!("x {:.2}  y {:.2}  w {:.2}  h {:.2}", o.min.x, o.min.y, size.x, size.y);
             text(at + vec2(8.0, 24.0), Align2::LEFT_TOP, &line, 9.0, DIM);
         }
+        for (n, part) in o.about.split('|').filter(|s| !s.is_empty()).enumerate() {
+            let below = vec2(8.0, 40.0 + 15.0 * n as f32);
+            text(at + below, Align2::LEFT_TOP, &part.to_uppercase(), 11.0, color);
+        }
     }
 }
 

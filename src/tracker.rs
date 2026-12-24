@@ -40,6 +40,8 @@ pub const MIRRORED: u8 = 16;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
     pub name: String,
+    /// What can be seen of a person, separated by `|`.
+    pub about: String,
     pub score: f32,
     pub min: Vec2,
     pub max: Vec2,
@@ -204,6 +206,12 @@ fn parse(buf: &[u8]) -> Option<Packet> {
             fn point(b: &mut &[u8]) -> Option<Vec2> {
                 Some(Vec2::new(f32s(b)?, f32s(b)?))
             }
+            fn string(b: &mut &[u8]) -> Option<String> {
+                let length = take::<1>(b)?[0] as usize;
+                let (text, rest) = b.split_at_checked(length)?;
+                *b = rest;
+                Some(String::from_utf8_lossy(text).into_owned())
+            }
             let _captured: [u8; 8] = take(b)?;
             let ms = f32s(b)?;
             let count = take::<1>(b)?[0] as usize;
@@ -217,10 +225,8 @@ fn parse(buf: &[u8]) -> Option<Packet> {
                     let mut all = Vec::new();
                     for _ in 0..count {
                         let (min, max, score) = (point(b)?, point(b)?, f32s(b)?);
-                        let length = take::<1>(b)?[0] as usize;
-                        let (name, rest) = b.split_at_checked(length)?;
-                        *b = rest;
-                        all.push(Object { name: String::from_utf8_lossy(name).into_owned(), score, min, max });
+                        let (name, about) = (string(b)?, string(b)?);
+                        all.push(Object { name, about, score, min, max });
                     }
                     Found::Objects(all)
                 }
@@ -267,8 +273,16 @@ mod tests {
         [0.1f32, 0.2, 0.3, 0.4, 0.9].iter().for_each(|v| b.extend(v.to_le_bytes()));
         b.push(3);
         b.extend(b"cup");
+        b.push(3);
+        b.extend(b"red");
         let Some(Packet::Extra { found: Found::Objects(o), .. }) = parse(&b) else { panic!("objects rejected") };
-        let cup = Object { name: "cup".into(), score: 0.9, min: Vec2::new(0.1, 0.2), max: Vec2::new(0.3, 0.4) };
+        let cup = Object {
+            name: "cup".into(),
+            about: "red".into(),
+            score: 0.9,
+            min: Vec2::new(0.1, 0.2),
+            max: Vec2::new(0.3, 0.4),
+        };
         assert_eq!(o, [cup]);
         assert!((1..b.len()).all(|cut| parse(&b[..cut]).is_none()));
         assert!(read_packet(&mut &u32::MAX.to_le_bytes()[..]).is_err());

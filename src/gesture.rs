@@ -36,7 +36,7 @@ pub struct Tuning {
     /// How long a hand that vanished keeps its last state.
     pub lost_grace: f64,
     pub swipe_distance: f32,
-    /// Fraction of the picture height, upwards.
+    /// Upwards, in hand lengths (wrist to middle knuckle), so the distance to the camera cancels.
     pub flick_distance: f32,
     pub swipe_time: f64,
     pub swipe_cooldown: f64,
@@ -55,7 +55,7 @@ impl Default for Tuning {
             exit_time: 0.12,
             lost_grace: 0.25,
             swipe_distance: 0.25,
-            flick_distance: 0.3,
+            flick_distance: 2.0,
             swipe_time: 0.35,
             swipe_cooldown: 1.0,
             reset_hold: 0.9,
@@ -81,8 +81,13 @@ fn extension(p: &Landmarks, knuckle: usize) -> f32 {
 /// Thumb tip to index tip over the size of the hand, as the camera sees it. The metric landmarks
 /// keep touching fingertips apart: judged by those, only 16 of 59 real pinches counted.
 fn pinch_gap(image: &Landmarks, aspect: f32) -> f32 {
+    ((image[4] - image[8]).truncate() * Vec2::new(aspect, 1.0)).length() / hand_size(image, aspect)
+}
+
+/// Wrist to middle knuckle in picture heights, or the same from the palm's width when that is foreshortened.
+fn hand_size(image: &Landmarks, aspect: f32) -> f32 {
     let far = |a: usize, b: usize| ((image[a] - image[b]).truncate() * Vec2::new(aspect, 1.0)).length();
-    far(4, 8) / far(0, 9).max(1.2 * far(5, 17)).max(1e-6)
+    far(0, 9).max(1.2 * far(5, 17)).max(1e-6)
 }
 
 /// Confidence of each pose, from metric landmarks and the `pinch_gap`.
@@ -354,10 +359,15 @@ impl Gestures {
         }
         // Upwards only, and not from a hand that has just come into view: raising and dropping a
         // hand would otherwise count.
+        // A moving hand blurs, so no clear pose will do as well as an open palm.
         let flicked = self.hands.iter().any(|h| {
-            let (Some(a), Some(b)) = (h.path.front(), h.path.back()) else { return false };
-            let d = b.1 - a.1;
-            h.pose == Pose::Palm && a.0 - h.born > 0.4 && d.y < -k.flick_distance && d.x.abs() < 0.5 * d.y.abs()
+            let Some(now) = h.path.back() else { return false };
+            let far = k.flick_distance * hand_size(&h.points, self.aspect);
+            matches!(h.pose, Pose::Palm | Pose::None)
+                && h.path.iter().filter(|p| p.0 - h.born > 0.4).any(|p| {
+                    let d = (now.1 - p.1) * Vec2::new(self.aspect, 1.0);
+                    d.y < -far && d.x.abs() < 0.7 * d.y.abs()
+                })
         });
         if flicked {
             self.swiped = t;
@@ -545,11 +555,19 @@ mod tests {
         let mut r = Rig::new();
         r.run(0.3, |u| palm(1.0 - 0.6 * u as f32));
         r.run(1.0, |_| palm(0.4));
-        r.run(0.3, |u| palm(0.4 + 0.6 * u as f32));
+        r.run(0.3, |u| palm(0.4 + 0.4 * u as f32));
         assert!(r.events.is_empty(), "{:?}", r.events);
         r.run(1.0, |_| palm(0.8));
         r.run(0.3, |u| palm(0.8 - 0.6 * u as f32));
         assert_eq!(r.events, [Event::Flick]);
+        // half as far from the camera's point of view, from twice the distance; then too slow
+        let small = |y: f32| vec![posed(Pose::Palm, true, vec2(0.5, y), 0.15, 16.0 / 9.0)];
+        for (seconds, wanted) in [(0.3, 1), (1.2, 0)] {
+            let mut r = Rig::new();
+            r.run(1.0, |_| small(0.7));
+            r.run(seconds, |u| small(0.7 - 0.3 * u as f32));
+            assert_eq!(r.events.len(), wanted, "in {seconds} s");
+        }
     }
 
     #[test]
