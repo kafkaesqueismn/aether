@@ -4,7 +4,7 @@ Bend a quarter of a million particles with your hands. A webcam tracks them, the
 
 ![A fist pulling a tidal stream out of the disc](docs/orbital.jpg)
 
-**Status:** the Physics, Vision and Spatial modes work. Polish and an outside review are still to come.
+**Status:** the Physics, Vision and Spatial modes work.
 
 ## Run
 
