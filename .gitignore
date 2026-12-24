@@ -1,0 +1,5 @@
+/target
+/.venv
+/assets/*.task
+/out
+__pycache__

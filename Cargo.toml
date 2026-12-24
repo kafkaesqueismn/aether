@@ -1,0 +1,21 @@
+[package]
+name = "aether"
+version = "0.1.0"
+edition = "2024"
+description = "Gesture-controlled spatial computing: webcam hands, GPU particles, real gravity"
+
+[dependencies]
+# wgpu and winit come through egui's re-exports, so the versions always match.
+egui = "0.38.1"
+egui-wgpu = { version = "0.38.1", features = ["winit"] }
+egui-winit = "0.38.1"
+bytemuck = { version = "1.25", features = ["derive"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+pollster = "1.0"
+png = "0.18"
+kepler = { path = "../kepler" }
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
