@@ -55,8 +55,11 @@ pub struct Stats {
     pub latency_ms: f32,
     pub cpu: i32,
     pub gpu: i32,
-    /// Empty while the camera is running.
+    /// Empty while pictures arrive.
     pub camera: String,
+    /// Whether the camera process runs at all, for the light.
+    pub camera_on: bool,
+    pub note: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +124,8 @@ pub struct Core {
     mesh: Vec<(usize, usize)>,
     /// Focus point and roll of the grabbing hand last frame.
     drag: Option<(Vec2, f32)>,
+    /// Which hand that is.
+    holder: Option<bool>,
     zoom_from: Option<f32>,
     last_hands: f64,
     start: f64,
@@ -200,6 +205,7 @@ impl Core {
             sight: Sight::default(),
             mesh: face_edges(),
             drag: None,
+            holder: None,
             zoom_from: None,
             last_hands: now,
             start: now,
@@ -508,6 +514,12 @@ impl Core {
             return;
         }
         let mode = self.gestures.mode;
+        let holder = if let Mode::Grab { right } = mode { Some(right) } else { None };
+        if holder != self.holder {
+            // the other hand starts its own grab instead of inheriting this one
+            self.world.release();
+            (self.drag, self.holder) = (None, holder);
+        }
         let mut wanted = [Well::default(); 2];
         for (side, well) in wanted.iter_mut().enumerate() {
             let Some((hand, focus)) = self.shown_hand(side == 1) else { continue };
@@ -585,12 +597,7 @@ impl Core {
 
     /// Radius of the object in the scene, for its shading.
     fn object_size(&self) -> f32 {
-        let own = match self.spatial.object {
-            Object::System => 2.2,
-            Object::Klein | Object::Trefoil => 1.3,
-            _ => 1.0,
-        };
-        own * self.spatial.scale
+        self.spatial.object.radius() * self.spatial.scale
     }
 
     /// Spatial mode: one pinch spins the object or, beside it, the view. Two pinches carry, turn
@@ -600,7 +607,7 @@ impl Core {
         let wide = vec2(self.view.aspect, 1.0);
         let [right, up, forward] = self.view.axes();
         let s = &self.spatial;
-        let radius = s.scale / (self.view.eye().distance(s.position) * HALF_FOV_TAN);
+        let radius = self.object_size() / (self.view.eye().distance(s.position) * HALF_FOV_TAN);
         let turn_between = |a: f32, b: f32| (b - a + TAU / 2.0).rem_euclid(TAU) - TAU / 2.0;
         match self.gestures.mode {
             Mode::Scale(_) => {

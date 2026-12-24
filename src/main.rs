@@ -125,6 +125,9 @@ impl Args {
                     let v = value()?;
                     let (w, h) = v.split_once('x').ok_or(bad(&v))?;
                     a.size = (w.parse().map_err(|_| bad(&v))?, h.parse().map_err(|_| bad(&v))?);
+                    if !(16..=8192).contains(&a.size.0) || !(16..=8192).contains(&a.size.1) {
+                        return Err(bad(&v));
+                    }
                 }
                 "--bench" => a.bench = true,
                 _ => return Err(format!("{HELP}\n\nunknown option {flag}")),
@@ -225,6 +228,10 @@ fn headless_input(size: (u32, u32), t: f64) -> egui::RawInput {
 }
 
 fn shot(args: &Args, file: &str) -> Result<(), Box<dyn Error>> {
+    // A picture of a live camera must never reach the disk.
+    if args.source.as_ref().is_some_and(|s| !std::path::Path::new(s).is_file()) {
+        return Err("--shot takes scripted hands or a video file, not a camera".into());
+    }
     let (mut core, texture, _) = offscreen(args)?;
     let view = texture.create_view(&Default::default());
     let dt = 1.0 / 60.0;
@@ -238,6 +245,8 @@ fn shot(args: &Args, file: &str) -> Result<(), Box<dyn Error>> {
             tracker.ask(core.wanted());
             let news = tracker.poll();
             core.stats.camera = news.status;
+            core.stats.camera_on = !news.over;
+            core.stats.note = news.note;
             news.found.into_iter().for_each(|(ms, found)| core.notice(now, ms, found));
             if let Some(f) = news.frame {
                 core.see(now, &f);
@@ -356,15 +365,16 @@ impl State {
         surface.configure(&device, &config);
         let now = unix_time();
         let mut core = args.core(device, queue, config.format, now);
-        if let Some(text) = settings::path().and_then(|p| std::fs::read_to_string(p).ok()) {
-            settings::read(&mut core, &text);
+        let stored = settings::path().and_then(|p| std::fs::read_to_string(p).ok());
+        if let Some(text) = &stored {
+            settings::read(&mut core, text);
             // what was asked for on the command line wins
             core.options.vectors |= args.vectors;
             core.options.greyscale &= !args.colour;
             core.spatial.wire |= args.wire;
             args.particles.into_iter().for_each(|n| core.set_particles(n));
         }
-        let saved = (settings::write(&mut core), now);
+        let saved = (stored.unwrap_or_default(), now);
         let input = egui_winit::State::new(core.ctx.clone(), egui::ViewportId::ROOT, &window, None, None, None);
         let mut s = State {
             window,
@@ -390,10 +400,13 @@ impl State {
     fn save(&mut self) {
         let text = settings::write(&mut self.core);
         if text != self.saved.0 {
-            if let Some(Err(e)) = settings::path().map(|p| settings::store(&p, &text)) {
-                eprintln!("settings not saved: {e}");
+            match settings::path().map(|p| settings::store(&p, &text)) {
+                Some(Err(e)) => {
+                    eprintln!("settings not saved, trying again in a minute: {e}");
+                    self.saved.1 += 60.0;
+                }
+                _ => self.saved.0 = text,
             }
-            self.saved.0 = text;
         }
     }
 
@@ -430,6 +443,8 @@ impl State {
             None => News { status: self.camera_note.clone(), ..Default::default() },
         };
         self.core.stats.camera = news.status;
+        self.core.stats.camera_on = self.tracker.is_some() && !news.over;
+        self.core.stats.note = news.note;
         news.found.into_iter().for_each(|(ms, found)| self.core.notice(now, ms, found));
         self.core.stats.cpu = self.load.cpu.load(Relaxed);
         self.core.stats.gpu = self.load.gpu.load(Relaxed);
@@ -481,6 +496,7 @@ impl State {
             KeyCode::KeyV => o.portrait ^= true,
             KeyCode::Equal => c.set_particles(c.gpu.count * 2),
             KeyCode::Minus => c.set_particles(c.gpu.count / 2),
+            KeyCode::KeyX if args.demo => {} // the demo promises to leave the camera alone
             KeyCode::KeyX => self.toggle_camera(args.source()),
             KeyCode::F11 => {
                 let full = self.window.fullscreen().is_none().then_some(Fullscreen::Borderless(None));

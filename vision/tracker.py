@@ -9,6 +9,7 @@ Packet: u32 length, u8 kind, body (little endian).
   kind 3  f64 capture time, f32 ms, u8 objects, then per object f32 x0 y0 x1 y1 score, u8 length, name,
           u8 length, what can be seen of a person (hair, clothes, expression), separated by |
   kind 4  f64 capture time, f32 ms, u8 columns, u8 rows, then per cell f32 xy in pictures per second
+  kind 5  text: an optional detector gave up, and why
 stdin takes one byte at a time: which extras to run (1 faces, 2 objects, 4 motion)
 whether the picture is in colour (8), and whether the camera mirrors it already (16). Closing it
 ends the process. People are outlined and described by what they wear and do:
@@ -97,11 +98,11 @@ class Extra(threading.Thread):
     """One optional detector at its own pace, so a slow one never holds up the hands."""
 
     wanted, changed = 0, threading.Condition()
-    mood = (0, None)  # when a face was last read, and its expression
+    mood = (0, None, 0, 0)  # when a face was last read, its expression, and where it was
 
-    def __init__(self, camera, bit, kind, load):
+    def __init__(self, camera, bit, kind, load, models):
         super().__init__(daemon=True)
-        self.camera, self.bit, self.kind, self.load = camera, bit, kind, load
+        self.camera, self.bit, self.kind, self.load, self.models = camera, bit, kind, load, models
 
     @classmethod
     def listen(cls):
@@ -112,21 +113,26 @@ class Extra(threading.Thread):
         os._exit(0)  # the parent has gone
 
     def run(self):
+        try:
+            self.work()
+        except BrokenPipeError:
+            pass
+        except Exception as e:  # say so, or the feature would just quietly be missing
+            send(5, f"{self.load.__name__} stopped: {e}".encode()[:300])
+
+    def work(self):
         detect, seen = None, 0
         while True:
             with self.changed:
                 self.changed.wait_for(lambda: self.wanted & self.bit)
-            detect = detect or self.load()
+            detect = detect or self.load(self.models)
             seen, item, _ = self.camera.after(seen)
             if item is None:
                 continue
             begin = time.perf_counter()
             body = detect(*item)
             if body is not None:
-                try:
-                    send(self.kind, struct.pack("<df", item[0], (time.perf_counter() - begin) * 1000) + body)
-                except BrokenPipeError:
-                    return
+                send(self.kind, struct.pack("<df", item[0], (time.perf_counter() - begin) * 1000) + body)
 
 
 def expression(shape):
@@ -148,12 +154,16 @@ def faces(folder):
         running_mode=vision.RunningMode.VIDEO, num_faces=2,
         min_face_detection_confidence=0.7, min_face_presence_confidence=0.7,
         output_face_blendshapes=True))
+    stamp = 0
 
     def detect(at, bgr):
-        result = marker.detect_for_video(rgb(bgr), int(at * 1000))
+        nonlocal stamp
+        stamp = max(stamp + 1, int(at * 1000))  # the clock may be set back
+        result = marker.detect_for_video(rgb(bgr), stamp)
         found = result.face_landmarks
         if len(found) == 1:  # with two faces it would be unclear whose expression this is
-            Extra.mood = at, expression({c.category_name: c.score for c in result.face_blendshapes[0]})
+            shape = {c.category_name: c.score for c in result.face_blendshapes[0]}
+            Extra.mood = at, expression(shape), found[0][1].x, found[0][1].y
         return struct.pack("<B", len(found)) + b"".join(
             np.array([(1 - q.x, q.y, q.z) for q in f], "<f4").tobytes() for f in found)
     return detect
@@ -247,16 +257,19 @@ def objects(folder):
     marks = vision.ImageSegmenter.create_from_options(vision.ImageSegmenterOptions(
         base_options=BaseOptions(model_asset_path=f"{folder}/person.tflite"),
         output_category_mask=True, output_confidence_masks=False))
-    recent, last = collections.deque(maxlen=5), 0
+    recent, last, place = collections.deque(maxlen=5), 0, (0, 0)
 
     def describe(at, bgr, box, worn):
         """Hair and clothes about once a second, and the most common answer of the last five."""
-        nonlocal last
-        if at - last > 3:
-            recent.clear()  # they were gone, so this may be someone else
+        nonlocal last, place
+        (x0, y0, x1, y1), (h, w) = box, bgr.shape[:2]
+        middle = (x0 + x1) / 2 / w, (y0 + y1) / 2 / h
+        if at - last > 3 or abs(middle[0] - place[0]) + abs(middle[1] - place[1]) > 0.25:
+            recent.clear()  # gone for a while or suddenly elsewhere, so this may be someone else
+            last = 0
+        place = middle
         if at - last > 0.8:
             last = at
-            x0, y0, x1, y1 = box
             crop = bgr[y0:y1, x0:x1]
             if min(crop.shape[:2]) > 60:
                 crop = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_AREA)
@@ -266,8 +279,9 @@ def objects(folder):
             answers = [r[part] for r in recent if part in r]
             if answers and not (part == "hair" and {"hat", "helmet"} & worn):
                 seen.append(most(np.array(answers))[0])
-        when, mood = Extra.mood
-        return "|".join(seen + sorted(worn) + [mood] * bool(mood and at - when < 0.5))
+        when, mood, x, y = Extra.mood
+        theirs = mood and at - when < 0.5 and x0 < x * w < x1 and y0 < y * h < (y0 + y1) / 2
+        return "|".join(seen + sorted(worn) + [mood] * bool(theirs))
 
     def detect(at, bgr):
         h, w = bgr.shape[:2]
@@ -356,7 +370,7 @@ def main():
     cam = Camera(a.source)
     cam.start()
     for bit, kind, load in ((1, 2, faces), (2, 3, objects), (4, 4, motion)):
-        Extra(cam, bit, kind, lambda load=load: load(a.models)).start()
+        Extra(cam, bit, kind, load, a.models).start()
     threading.Thread(target=Extra.listen, daemon=True).start()
     stamp = seen = 0
     while True:

@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub type Landmarks = [Vec3; 21];
 
@@ -67,8 +68,13 @@ pub const FACE_POINTS: usize = 478;
 #[derive(Debug)]
 enum Packet {
     Status(String),
+    /// An optional detector gave up, and why.
+    Note(String),
     Frame(Frame),
-    Extra { ms: f32, found: Found },
+    Extra {
+        ms: f32,
+        found: Found,
+    },
 }
 
 /// Everything new since the last look.
@@ -79,7 +85,16 @@ pub struct News {
     pub status: String,
     /// At most one result per detector, with its inference time.
     pub found: Vec<(f32, Found)>,
+    /// Why an optional detector stopped, if one did.
+    pub note: String,
+    /// The process is gone.
+    pub over: bool,
+    /// When the last picture arrived.
+    pub fed: Option<Instant>,
 }
+
+/// A picture older than this is no longer called live.
+const STALLED: Duration = Duration::from_millis(1500);
 
 pub struct Tracker {
     child: Child,
@@ -114,9 +129,11 @@ impl Tracker {
                 let mut l = shared.lock().unwrap();
                 match packet {
                     Ok(Packet::Status(s)) => l.status = s,
+                    Ok(Packet::Note(s)) => l.note = s,
                     // an unread older frame is dropped here, so delay never builds up
                     Ok(Packet::Frame(f)) => {
                         l.status.clear();
+                        l.fed = Some(Instant::now());
                         l.frame = Some(f);
                     }
                     Ok(Packet::Extra { ms, found }) => {
@@ -126,6 +143,7 @@ impl Tracker {
                     }
                     Err(e) => {
                         l.status = format!("vision process stopped: {e}");
+                        l.over = true;
                         return;
                     }
                 }
@@ -134,9 +152,23 @@ impl Tracker {
         Ok(Tracker { child, control, asked: 0, latest })
     }
 
-    pub fn poll(&self) -> News {
+    pub fn poll(&mut self) -> News {
         let mut l = self.latest.lock().unwrap();
-        News { frame: l.frame.take(), status: l.status.clone(), found: std::mem::take(&mut l.found) }
+        if l.over {
+            // nothing reads its pictures any more, so it must not keep the camera open
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        } else if l.status.is_empty() && l.fed.is_some_and(|t| t.elapsed() > STALLED) {
+            l.status = "camera on, but not answering".into();
+        }
+        News {
+            frame: l.frame.take(),
+            status: l.status.clone(),
+            note: l.note.clone(),
+            found: std::mem::take(&mut l.found),
+            over: l.over,
+            fed: l.fed,
+        }
     }
 
     /// Chooses the optional detectors (`FACES | OBJECTS | MOTION`), and `COLOUR`. The others stop using the CPU.
@@ -189,10 +221,14 @@ fn parse(buf: &[u8]) -> Option<Packet> {
     let b = &mut body;
     match kind {
         0 => Some(Packet::Status(String::from_utf8_lossy(b).into_owned())),
+        5 => Some(Packet::Note(String::from_utf8_lossy(b).into_owned())),
         1 => {
             let captured = f64::from_le_bytes(take(b)?);
             let (infer_ms, camera_fps) = (f32s(b)?, f32s(b)?);
             let size = (u16::from_le_bytes(take(b)?) as u32, u16::from_le_bytes(take(b)?) as u32);
+            if size.0 > 8192 || size.1 > 8192 {
+                return None; // more than a texture holds
+            }
             let mut hands = Vec::new();
             for _ in 0..take::<1>(b)?[0] {
                 let right = take::<1>(b)?[0] != 0;

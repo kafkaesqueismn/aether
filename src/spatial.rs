@@ -27,6 +27,15 @@ impl Object {
         ["EARTH", "PLANETARY SYSTEM", "KLEIN BOTTLE", "TREFOIL KNOT", "ICOSAHEDRON"][self as usize]
     }
 
+    /// Roughly how far it reaches from its middle.
+    pub fn radius(self) -> f32 {
+        match self {
+            Object::System => 2.2,
+            Object::Klein | Object::Trefoil => 1.3,
+            _ => 1.0,
+        }
+    }
+
     pub fn notes(self) -> &'static [&'static str] {
         match self {
             Object::Earth => &["coast  natural earth 1:110m", "daylight  real, from the clock"],
@@ -402,12 +411,16 @@ impl Spatial {
         steps
     }
 
-    /// Where the line of sight through a screen point first meets the object's unit sphere, in the
-    /// object's own coordinates.
+    /// Where the line of sight through a screen point meets the object, in the object's own coordinates.
     pub fn pick(&self, view: &View, ndc: Vec2) -> Option<Vec3> {
         let into = self.model().inverse();
         let eye = into.transform_point3(view.eye());
         let ray = (into.transform_point3(view.unproject(ndc, false)) - eye).normalize();
+        if !matches!(self.object, Object::Earth | Object::Icosahedron) {
+            // no simple surface to hit, so take the depth of the middle
+            let p = eye - ray * eye.length_squared() / eye.dot(ray);
+            return (p.length() < self.object.radius() * 1.2).then_some(p);
+        }
         let (b, c) = (eye.dot(ray), eye.length_squared() - 1.0);
         let root = b * b - c;
         (root >= 0.0 && -b - root.sqrt() > 0.0).then(|| eye + ray * (-b - root.sqrt()))
@@ -492,5 +505,12 @@ mod tests {
         let (lat, lon) = lat_lon(s.pick(&view, Vec2::ZERO).unwrap());
         assert!(lat.abs() < 0.1 && (lon - 15.0).abs() < 0.1, "{lat} {lon}");
         assert!(s.pick(&view, Vec2::ONE).is_none());
+        // beside the unit sphere but on the outer planets, also after moving and turning it
+        s.show(Object::System, view.yaw);
+        s.position = vec3(0.3, 0.2, -0.4);
+        let beside = view.matrix().project_point3(s.position + view.axes()[0] * 1.5).truncate();
+        let p = s.model().transform_point3(s.pick(&view, beside).expect("on the system"));
+        // the plane faces the eye, not the axis of the view, hence the tolerance
+        assert!(p.distance(s.position + view.axes()[0] * 1.5) < 0.2, "{p}");
     }
 }

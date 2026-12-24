@@ -39,8 +39,9 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
     };
     let live = core.stats.camera.is_empty();
 
-    // The camera light is never hidden, not even in showcase mode.
-    let light = if live { CYAN } else { HAIR };
+    // The camera light is never hidden, not even in showcase mode, and stays on while the camera
+    // process runs, whether or not pictures arrive.
+    let light = if core.stats.camera_on { CYAN } else { HAIR };
     p.circle_filled(pos2(r.right() - 3.0, r.bottom() - 6.0), 3.0, light);
     if core.options.showcase || !core.options.hud {
         panel(core, ctx);
@@ -97,6 +98,9 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
         let moving = cells.iter().filter(|v| v.length() > 0.06).count() * 100 / cells.len().max(1);
         notes.push(format!("faces {}  hands {}", core.sight.faces.len(), core.gestures.hands.len()));
         notes.push(format!("objects {}  moving {moving} %", core.sight.objects.len()));
+        if !core.stats.note.is_empty() {
+            notes.push(core.stats.note.clone());
+        }
     } else if core.stage == Stage::Spatial {
         notes.extend(core.spatial.object.notes().iter().map(|s| s.to_string()));
         notes.push(format!("scale {:.2}", core.spatial.scale));

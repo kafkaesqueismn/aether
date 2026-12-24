@@ -340,7 +340,7 @@ impl Gestures {
             // A grab owns the interaction: the other hand cannot turn it into a reset or a swipe.
         } else if let Some(h) = self.hands.iter().find(|h| h.pose == Pose::Pinch) {
             self.mode = Mode::Grab { right: h.right };
-        } else if count(Pose::Palm) == 2 {
+        } else if self.hands.iter().filter(|h| h.pose == Pose::Palm && h.visible).count() == 2 {
             if !matches!(self.mode, Mode::Reset(_)) {
                 self.since = t;
                 self.spent = false;
@@ -353,6 +353,10 @@ impl Gestures {
             }
         } else {
             self.mode = Mode::Free;
+        }
+        if self.mode != Mode::Free {
+            // the movement of a drag is not the start of a swipe
+            self.hands.iter_mut().for_each(|h| h.path.clear());
         }
         if self.mode != Mode::Free || t - self.swiped < k.swipe_cooldown {
             return None;
@@ -535,6 +539,24 @@ mod tests {
         assert!(r.events.is_empty(), "too early");
         r.run(3.0, both);
         assert_eq!(r.events, [Event::Reset]);
+    }
+
+    #[test]
+    fn hands_that_left_cannot_finish_a_reset() {
+        let mut r = Rig::new();
+        r.run(0.9, |_| vec![at(Pose::Palm, true, 0.7), at(Pose::Palm, false, 0.3)]);
+        assert!(matches!(r.g.mode, Mode::Reset(p) if p > 0.7), "{:?}", r.g.mode);
+        r.run(0.5, |_| vec![]);
+        assert!(r.events.is_empty());
+    }
+
+    #[test]
+    fn letting_go_after_a_fast_drag_is_not_a_swipe() {
+        let mut r = Rig::new();
+        r.run(0.4, |_| vec![at(Pose::Pinch, true, 0.2)]);
+        r.run(0.3, |u| vec![at(Pose::Pinch, true, 0.2 + 0.6 * u as f32)]);
+        r.run(0.5, |_| vec![at(Pose::Palm, true, 0.8)]);
+        assert!(r.events.is_empty(), "{:?}", r.events);
     }
 
     #[test]

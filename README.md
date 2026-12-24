@@ -25,7 +25,7 @@ Needs Rust, `uv`, a Vulkan GPU, and [Kepler](https://github.com/kafkaesqueismn/k
 | two pinches | zoom |
 | point | read the field strength at the fingertip |
 | fast sideways swipe | next mode: physics, vision, spatial |
-| open palm thrown upwards | next scene in this mode |
+| open palm thrown upwards | next scene in this mode; in vision, greyscale or colour |
 | two open palms, held | reset |
 
 | key | | key | |
@@ -42,7 +42,9 @@ Without a camera: left mouse button is a fist, right is a palm, middle is a pinc
 
 ## Vision mode
 
-Your camera picture with what the computer finds in it: face mesh, hand skeletons, objects with confidence scores, optical flow, outlines and coordinates. Point at an object to highlight it. `Tab` switches each layer on or off and sets how sure it must be about objects. Faces are outlined only: nothing identifies or remembers a person.
+Your camera picture with what the computer finds in it: face mesh, hand skeletons, objects with confidence scores, optical flow, outlines and coordinates. Point at an object to highlight it. `Tab` switches each layer on or off and sets how sure it must be about objects. Nothing identifies or remembers a person.
+
+The largest person in view is described by what shows: length and colour of hair, colour of the top, glasses or a hat, and a smile, open mouth, closed eyes or raised eyebrows. A segmentation model marks which pixels are hair and which are clothes, and the colours are measured there, hair against the face so that lighting matters less. It does not guess at age, sex, origin or health. Coloured light still fools it.
 
 Detectors guess, so guesses are filtered. An object must be found three times in a row in the same place, a hand near the camera is not a person, and motion counts only where the picture changed by more than its noise. In a dark, grainy picture that hides some real motion.
 
@@ -98,7 +100,7 @@ The scenes: a disc on circular orbits with two companions, the figure-eight thre
 
 In spatial mode each particle hangs on a damped spring to its place on the object, `a = 30 (home - x) - 7 v`, plus the pull of the hands. It is slightly underdamped, so a torn object overshoots a little and closes in about a second. Points are spread evenly over the curved surfaces by accepting each in proportion to the area it stands for.
 
-`cargo test` runs the real shader and checks its order of convergence, energy and angular momentum on an eccentric orbit, and agreement with the CPU field. `.venv/bin/python tests/motion_test.py` checks for motion that is not there. Gesture tests use landmarks from real photos.
+`cargo test` runs the real shader and checks its order of convergence, energy and angular momentum on an eccentric orbit, and agreement with the CPU field. `.venv/bin/python tests/motion_test.py` checks for motion that is not there, `tests/person_test.py` the names given to hair and clothes in different light. Gesture tests use landmarks from real photos.
 
 ![Field vectors between a repelling and an attracting hand](docs/field.jpg)
 
@@ -118,6 +120,10 @@ Drawing dominates at high counts, and the cost depends on how much of the screen
 
 The Earth at 1920x1080 (`--bench --spatial 1`): 2.42 ms median and 3.97 ms p99 with 262,144 particles, 10.58 and 16.47 ms with 2,097,152. Changing scene builds the new object on the CPU first, a short hitch that grows with the particle count.
 
+## Settings
+
+What you change in the panel or with the keys is kept in `~/.config/aether/settings`. Delete the file for the defaults. Showcase, the 9:16 frame and the scene start fresh each time.
+
 ## Privacy
 
 Everything runs locally. Pictures and landmarks travel over a pipe between two processes, never a socket, and are never saved. `X` kills the camera process. The dot at the bottom right shows the camera state in every mode.
@@ -128,7 +134,6 @@ Everything runs locally. Pictures and landmarks travel over a pipe between two p
 - Bodies do not collide.
 - From some angles a relaxed hand looks like a pinch: 8 of 116 photos of hands doing nothing in particular.
 - "Frame age" starts when the picture reaches the program. Camera exposure and the display add more.
-- Tuning is not saved between runs.
 - Object detection still makes mistakes, and hairbrushes and combs are hit and miss.
 - MediaPipe is pinned to 0.10.35: version 1.5.0 was killed while loading the model on the development machine, cause unknown.
 
