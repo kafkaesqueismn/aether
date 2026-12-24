@@ -522,7 +522,8 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        if let Some(s) = &mut self.state {
+        // Taken, so that it is dropped here: the clipboard crashes if it outlives the display connection.
+        if let Some(mut s) = self.state.take() {
             s.save();
         }
     }
