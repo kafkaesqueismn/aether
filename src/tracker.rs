@@ -1,8 +1,8 @@
 //! Runs the vision process and keeps its newest result. Killing the process is the camera switch.
-use glam::Vec3;
-use std::io::{self, Read};
+use glam::{Vec2, Vec3};
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 pub type Landmarks = [Vec3; 21];
@@ -24,24 +24,64 @@ pub struct Frame {
     pub camera_fps: f32,
     pub hands: Vec<RawHand>,
     pub size: (u32, u32),
-    pub grey: Vec<u8>,
+    /// One grey byte a pixel, or four (RGBA) when colour was asked for.
+    pub pixels: Vec<u8>,
 }
+
+pub const FACES: u8 = 1;
+pub const OBJECTS: u8 = 2;
+pub const MOTION: u8 = 4;
+/// Not a detector: send the picture in colour.
+pub const COLOUR: u8 = 8;
+
+/// A detection, in the same mirrored picture coordinates as the hands.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Object {
+    pub name: String,
+    pub score: f32,
+    pub min: Vec2,
+    pub max: Vec2,
+}
+
+/// Average motion in each cell, in pictures per second. Rows from the top.
+#[derive(Clone, Debug, Default)]
+pub struct Motion {
+    pub columns: usize,
+    pub cells: Vec<Vec2>,
+}
+
+/// One result of an optional detector.
+#[derive(Clone, Debug)]
+pub enum Found {
+    Faces(Vec<Vec<Vec3>>),
+    Objects(Vec<Object>),
+    Motion(Motion),
+}
+
+pub const FACE_POINTS: usize = 478;
 
 #[derive(Debug)]
 enum Packet {
     Status(String),
     Frame(Frame),
+    Extra { ms: f32, found: Found },
 }
 
+/// Everything new since the last look.
 #[derive(Default)]
-struct Latest {
-    frame: Option<Frame>,
-    status: String,
+pub struct News {
+    pub frame: Option<Frame>,
+    /// Empty while the camera is running.
+    pub status: String,
+    /// At most one result per detector, with its inference time.
+    pub found: Vec<(f32, Found)>,
 }
 
 pub struct Tracker {
     child: Child,
-    latest: Arc<Mutex<Latest>>,
+    control: ChildStdin,
+    asked: u8,
+    latest: Arc<Mutex<News>>,
 }
 
 impl Tracker {
@@ -54,13 +94,15 @@ impl Tracker {
         let mut child = Command::new(python)
             .arg("-I")
             .arg(root.join("vision/tracker.py"))
-            .args(["--source", source, "--model"])
-            .arg(root.join("assets/hand_landmarker.task"))
+            .args(["--source", source, "--models"])
+            .arg(root.join("assets"))
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        let control = child.stdin.take().expect("stdin is piped");
         let mut pipe = io::BufReader::with_capacity(1 << 20, child.stdout.take().expect("stdout is piped"));
-        let latest = Arc::new(Mutex::new(Latest { frame: None, status: "starting".into() }));
+        let latest = Arc::new(Mutex::new(News { status: "starting".into(), ..Default::default() }));
         let shared = latest.clone();
         std::thread::spawn(move || {
             loop {
@@ -73,6 +115,11 @@ impl Tracker {
                         l.status.clear();
                         l.frame = Some(f);
                     }
+                    Ok(Packet::Extra { ms, found }) => {
+                        let kind = std::mem::discriminant(&found);
+                        l.found.retain(|(_, f)| std::mem::discriminant(f) != kind);
+                        l.found.push((ms, found));
+                    }
                     Err(e) => {
                         l.status = format!("vision process stopped: {e}");
                         return;
@@ -80,13 +127,21 @@ impl Tracker {
                 }
             }
         });
-        Ok(Tracker { child, latest })
+        Ok(Tracker { child, control, asked: 0, latest })
     }
 
-    /// The newest frame if one arrived since the last call, and the status (empty when running).
-    pub fn poll(&self) -> (Option<Frame>, String) {
+    pub fn poll(&self) -> News {
         let mut l = self.latest.lock().unwrap();
-        (l.frame.take(), l.status.clone())
+        News { frame: l.frame.take(), status: l.status.clone(), found: std::mem::take(&mut l.found) }
+    }
+
+    /// Chooses the optional detectors (`FACES | OBJECTS | MOTION`), and `COLOUR`. The others stop using the CPU.
+    pub fn ask(&mut self, extras: u8) {
+        if extras != self.asked {
+            self.asked = extras;
+            // a dead process is reported by the reading thread
+            let _ = self.control.write_all(&[extras]);
+        }
     }
 }
 
@@ -139,8 +194,41 @@ fn parse(buf: &[u8]) -> Option<Packet> {
                 let right = take::<1>(b)?[0] != 0;
                 hands.push(RawHand { right, score: f32s(b)?, image: points(b)?, world: points(b)? });
             }
-            let grey = (b.len() == (size.0 * size.1) as usize).then(|| b.to_vec())?;
-            Some(Packet::Frame(Frame { captured, infer_ms, camera_fps, hands, size, grey }))
+            let area = (size.0 * size.1) as usize;
+            let pixels = (b.len() == area || b.len() == area * 4).then(|| b.to_vec())?;
+            Some(Packet::Frame(Frame { captured, infer_ms, camera_fps, hands, size, pixels }))
+        }
+        2..=4 => {
+            fn point(b: &mut &[u8]) -> Option<Vec2> {
+                Some(Vec2::new(f32s(b)?, f32s(b)?))
+            }
+            let _captured: [u8; 8] = take(b)?;
+            let ms = f32s(b)?;
+            let count = take::<1>(b)?[0] as usize;
+            let found = match kind {
+                2 => Found::Faces(
+                    (0..count)
+                        .map(|_| (0..FACE_POINTS).map(|_| Some(Vec3::new(f32s(b)?, f32s(b)?, f32s(b)?))).collect())
+                        .collect::<Option<_>>()?,
+                ),
+                3 => {
+                    let mut all = Vec::new();
+                    for _ in 0..count {
+                        let (min, max, score) = (point(b)?, point(b)?, f32s(b)?);
+                        let length = take::<1>(b)?[0] as usize;
+                        let (name, rest) = b.split_at_checked(length)?;
+                        *b = rest;
+                        all.push(Object { name: String::from_utf8_lossy(name).into_owned(), score, min, max });
+                    }
+                    Found::Objects(all)
+                }
+                _ => {
+                    let rows = take::<1>(b)?[0] as usize;
+                    let cells = (0..count * rows).map(|_| point(b)).collect::<Option<_>>()?;
+                    Found::Motion(Motion { columns: count, cells })
+                }
+            };
+            b.is_empty().then_some(Packet::Extra { ms, found })
         }
         _ => None,
     }
@@ -163,13 +251,24 @@ mod tests {
         (0..126).for_each(|i| b.extend((i as f32).to_le_bytes()));
         b.extend([10, 20]);
         let Some(Packet::Frame(f)) = parse(&b) else { panic!("valid packet rejected") };
-        assert_eq!((f.captured, f.size, f.grey), (7.5, (2, 1), vec![10, 20]));
+        assert_eq!((f.captured, f.size, f.pixels), (7.5, (2, 1), vec![10, 20]));
         assert!(f.hands[0].right);
         assert_eq!(f.hands[0].image[20].z, 62.0);
         assert_eq!(f.hands[0].world[0].x, 63.0);
         for cut in 1..b.len() {
             assert!(parse(&b[..cut]).is_none(), "accepted {cut} bytes");
         }
+        let mut b = vec![3u8];
+        b.extend(7.5f64.to_le_bytes());
+        b.extend(38f32.to_le_bytes());
+        b.push(1);
+        [0.1f32, 0.2, 0.3, 0.4, 0.9].iter().for_each(|v| b.extend(v.to_le_bytes()));
+        b.push(3);
+        b.extend(b"cup");
+        let Some(Packet::Extra { found: Found::Objects(o), .. }) = parse(&b) else { panic!("objects rejected") };
+        let cup = Object { name: "cup".into(), score: 0.9, min: Vec2::new(0.1, 0.2), max: Vec2::new(0.3, 0.4) };
+        assert_eq!(o, [cup]);
+        assert!((1..b.len()).all(|cut| parse(&b[..cut]).is_none()));
         assert!(read_packet(&mut &u32::MAX.to_le_bytes()[..]).is_err());
     }
 }

@@ -3,7 +3,8 @@ struct Post {
     bloom: f32,
     backdrop: f32,
     time: f32,
-    pad: f32,
+    edges: f32,
+    colour: f32,  // 1 when the picture has colour, 0 when it is one grey channel
 }
 @group(0) @binding(0) var linear_clamp: sampler;
 @group(0) @binding(1) var source: texture_2d<f32>;
@@ -55,8 +56,20 @@ fn compose(i: Out) -> @location(0) vec4f {
     if post.backdrop > 0.0 {
         let uv = i.uv * post.picture.xy + post.picture.zw;
         let inside = all(uv >= vec2f(0)) && all(uv <= vec2f(1));
-        let grey = textureSampleLevel(picture, linear_clamp, uv, 0.0).r;
-        c += vec3f(0.80, 0.92, 1.0) * pow(grey, 2.4) * post.backdrop * select(0.0, 1.0, inside);
+        if post.edges > 0.0 {
+            // Sobel: outlines, with a threshold above sensor noise
+            let t = 1.0 / vec2f(textureDimensions(picture));
+            var g: array<f32, 9>;
+            for (var k = 0; k < 9; k++) {
+                let q = textureSampleLevel(picture, linear_clamp, uv + vec2f(f32(k % 3 - 1), f32(k / 3 - 1)) * t, 0.0).rgb;
+                g[k] = select(q.r, dot(q, vec3f(0.299, 0.587, 0.114)), post.colour > 0.5);
+            }
+            let s = vec2f(g[2] + 2.0 * g[5] + g[8] - g[0] - 2.0 * g[3] - g[6], g[6] + 2.0 * g[7] + g[8] - g[0] - 2.0 * g[1] - g[2]);
+            c += vec3f(0.10, 0.62, 0.80) * smoothstep(0.3, 2.0, length(s)) * 0.7 * post.edges * select(0.0, 1.0, inside);
+        }
+        let p = textureSampleLevel(picture, linear_clamp, uv, 0.0).rgb;
+        let grey = vec3f(0.80, 0.92, 1.0) * pow(p.r, 2.4);
+        c += select(grey, pow(p, vec3f(2.4)) * 1.5, post.colour > 0.5) * post.backdrop * select(0.0, 1.0, inside);
     }
     c *= 1.0 - 0.55 * smoothstep(0.35, 0.95, length(from_centre) * 1.25);
     // Logarithmic response, as in astronomical images: faint streams and dense cores both keep

@@ -2,10 +2,10 @@
 //! The window, the screenshots and the benchmark all go through `Core::frame`.
 use crate::gesture::{Event, Gestures, Hand, Mode, Pose};
 use crate::gpu::{self, Camera, Gpu, Line, Post, Scene};
-use crate::tracker::{Frame, Landmarks};
+use crate::tracker::{COLOUR, FACES, Found, Frame, Landmarks, MOTION, Motion, OBJECTS, Object};
 use crate::world::{Preset, View, Well, World};
 use egui_wgpu::wgpu;
-use glam::{Vec2, Vec4, vec2, vec4};
+use glam::{Vec2, Vec3, Vec4, vec2, vec4};
 use std::f32::consts::TAU;
 
 pub const MIN_PARTICLES: u32 = 1 << 15;
@@ -22,6 +22,7 @@ pub struct Calibration {
 
 pub struct Options {
     pub backdrop: bool,
+    pub greyscale: bool,
     pub vectors: bool,
     pub hud: bool,
     pub showcase: bool,
@@ -31,12 +32,22 @@ pub struct Options {
     pub bloom: f32,
     pub strength: f32,
     pub auto_quality: bool,
+    pub skeleton: bool,
+    pub mesh: bool,
+    pub objects: bool,
+    pub motion: bool,
+    pub edges: bool,
+    pub coordinates: bool,
+    /// Confidence an object needs before it is shown.
+    pub sure: f32,
 }
 
 #[derive(Default)]
 pub struct Stats {
     pub frame_ms: f32,
     pub infer_ms: f32,
+    /// Faces, objects, motion.
+    pub extra_ms: [f32; 3],
     pub camera_fps: f32,
     pub latency_ms: f32,
     pub cpu: i32,
@@ -44,6 +55,32 @@ pub struct Stats {
     /// Empty while the camera is running.
     pub camera: String,
 }
+
+/// What the optional detectors last reported, gliding between reports. Gone after `FORGET` seconds.
+#[derive(Default)]
+pub struct Sight {
+    pub faces: Vec<Vec<Vec3>>,
+    pub objects: Vec<Object>,
+    pub motion: Motion,
+    targets: (Vec<Vec<Vec3>>, Vec<Object>),
+    heard: [f64; 3],
+    suspects: Vec<Suspect>,
+}
+
+/// An object that has to be seen repeatedly before it counts.
+struct Suspect {
+    object: Object,
+    hits: u32,
+    misses: u32,
+    /// Sum of its scores, so a long-standing name is not swapped for a passing one.
+    trust: f32,
+}
+
+/// Detections in a row before an object is shown (about 0.2 s), and misses before it goes.
+const HITS: u32 = 4;
+const MISSES: u32 = 4;
+
+const FORGET: f64 = 0.6;
 
 pub struct Core {
     pub gpu: Gpu,
@@ -57,6 +94,12 @@ pub struct Core {
     ui: egui_wgpu::Renderer,
     picture_aspect: f32,
     shown: [Option<Landmarks>; 2],
+    /// Vision mode instead of physics.
+    pub vision: bool,
+    /// 0 in physics, 1 in vision, in between while changing over.
+    blend: f32,
+    pub sight: Sight,
+    mesh: Vec<(usize, usize)>,
     /// Focus point and roll of the grabbing hand last frame.
     drag: Option<(Vec2, f32)>,
     zoom_from: Option<f32>,
@@ -96,6 +139,7 @@ impl Core {
             calibration: Calibration { reach: 1.0, offset: Vec2::ZERO },
             options: Options {
                 backdrop: true,
+                greyscale: true,
                 vectors: false,
                 hud: true,
                 showcase: false,
@@ -105,12 +149,23 @@ impl Core {
                 bloom: 0.55,
                 strength: 1.0,
                 auto_quality: true,
+                skeleton: true,
+                mesh: true,
+                objects: true,
+                motion: true,
+                edges: true,
+                coordinates: true,
+                sure: 0.6,
             },
             stats: Stats { cpu: -1, gpu: -1, ..Default::default() },
             ctx,
             ui,
             picture_aspect: 16.0 / 9.0,
             shown: [None, None],
+            vision: false,
+            blend: 0.0,
+            sight: Sight::default(),
+            mesh: face_edges(),
             drag: None,
             zoom_from: None,
             last_hands: now,
@@ -119,7 +174,46 @@ impl Core {
         }
     }
 
+    /// Which optional detectors the camera process should run, and whether to send colour.
+    pub fn wanted(&self) -> u8 {
+        let o = &self.options;
+        let on = |bit, wanted| if self.vision && wanted { bit } else { 0 };
+        on(FACES, o.mesh) | on(OBJECTS, o.objects) | on(MOTION, o.motion) | if o.greyscale { 0 } else { COLOUR }
+    }
+
+    /// Steps through the physics scenes and then vision, as one loop.
+    pub fn turn(&mut self, by: i32) {
+        let stops = Preset::ALL.len() as i32 + 1;
+        let here = if self.vision { stops - 1 } else { self.world.preset as i32 };
+        match Preset::ALL.get((here + by).rem_euclid(stops) as usize) {
+            Some(&p) => self.set_preset(p),
+            None => self.vision = true,
+        }
+    }
+
+    pub fn notice(&mut self, now: f64, ms: f32, found: Found) {
+        let s = &mut self.sight;
+        let i = match found {
+            Found::Faces(f) => {
+                s.targets.0 = f;
+                0
+            }
+            Found::Objects(o) => {
+                let hands: Vec<_> = self.gestures.hands.iter().map(|h| bounds(&h.points)).collect();
+                s.confirm(o, &hands, self.options.sure);
+                1
+            }
+            Found::Motion(m) => {
+                s.motion = m;
+                2
+            }
+        };
+        s.heard[i] = now;
+        self.stats.extra_ms[i] = ms;
+    }
+
     pub fn set_preset(&mut self, preset: Preset) {
+        self.vision = false;
         self.gpu.set_home(&preset.particles(self.gpu.count));
         self.world.restart(preset);
         (self.view.distance, self.view.pitch) = preset.view();
@@ -150,8 +244,8 @@ impl Core {
 
     /// Takes a new camera frame, or synthetic hands with an empty picture.
     pub fn see(&mut self, now: f64, frame: &Frame) {
-        if !frame.grey.is_empty() {
-            self.gpu.set_picture(frame.size, &frame.grey);
+        if !frame.pixels.is_empty() {
+            self.gpu.set_picture(frame.size, &frame.pixels);
             self.picture_aspect = frame.size.0 as f32 / frame.size.1 as f32;
             self.stats.infer_ms = frame.infer_ms;
             self.stats.camera_fps = frame.camera_fps;
@@ -159,8 +253,9 @@ impl Core {
         }
         self.last_hands = now;
         match self.gestures.update(frame.captured, &frame.hands) {
+            Some(Event::Reset) if self.vision => {}
             Some(Event::Reset) => self.world.restart(self.world.preset),
-            Some(Event::Swipe(by)) => self.set_preset(self.world.preset.next(by)),
+            Some(Event::Swipe(by)) => self.turn(by),
             None => {}
         }
     }
@@ -182,7 +277,9 @@ impl Core {
         }
         self.keep_pace(dt as f32);
         self.interact(dt as f32);
-        let steps = self.world.advance(dt);
+        self.blend += (self.vision as u8 as f32 - self.blend) * (1.0 - (-dt as f32 / 0.18).exp());
+        self.sight.glide(now, dt as f32, self.wanted());
+        let steps = if self.vision { vec![] } else { self.world.advance(dt) };
         let lines = self.lines();
 
         self.ctx.set_zoom_factor((at[3] as f32 / 1080.0).clamp(0.5, 3.0));
@@ -205,7 +302,7 @@ impl Core {
                 lead: self.world.lead() as f32,
                 streak: if self.world.paused || self.world.morphing() { 0.0 } else { dt.min(0.034) as f32 * 1.1 },
                 radius: (1.25 * scale).max(0.8),
-                gain: 0.17 * crowd * (1.0 - decay) / 0.1,
+                gain: 0.17 * (1.0 - self.blend) * crowd * (1.0 - decay) / 0.1,
                 speed: if self.world.preset == Preset::FigureEight { 1.9 } else { 1.65 },
                 distance: self.view.eye().length(),
             },
@@ -217,10 +314,17 @@ impl Core {
                     (1.0 - (1.0 - o.y) / cover.y) / 2.0,
                 ),
                 bloom: self.options.bloom * if show { 1.5 } else { 1.0 },
-                backdrop: if self.options.backdrop && self.stats.camera.is_empty() { 0.16 } else { 0.0 },
+                backdrop: if self.options.backdrop && self.stats.camera.is_empty() {
+                    0.16 + 0.5 * self.blend
+                } else {
+                    0.0
+                },
                 time: ((now - self.start) % 60.0) as f32,
-                pad: 0.0,
+                colour: 0.0, // set by the renderer to match the picture it has
+                pad: [0.0; 3],
+                edges: if self.options.edges { self.blend } else { 0.0 },
             },
+            particles: self.blend < 0.99,
             lines: &lines,
             decay,
         };
@@ -268,6 +372,13 @@ impl Core {
                 (Some(h), None) => Some(h.points),
                 (None, _) => None,
             };
+        }
+        if self.vision {
+            self.world.wanted.iter_mut().for_each(|w| w.strength = 0.0);
+            self.world.wells = self.world.wanted;
+            self.world.release();
+            (self.drag, self.zoom_from) = (None, None);
+            return;
         }
         let mode = self.gestures.mode;
         let mut wanted = [Well::default(); 2];
@@ -389,7 +500,10 @@ impl Core {
             (0..n).for_each(|i| add(at(i), at(i + 1), color, width));
         };
 
-        if self.options.vectors {
+        if self.vision {
+            self.vision_lines(&mut add);
+        }
+        if self.options.vectors && !self.vision {
             let (nx, ny) = ((22.0 * self.view.aspect.sqrt()) as i32, 15);
             for (ix, iy) in (0..nx).flat_map(|x| (0..ny).map(move |y| (x, y))) {
                 let p = vec2((ix as f32 + 0.5) / nx as f32, (iy as f32 + 0.5) / ny as f32) * 2.0 - 1.0;
@@ -405,7 +519,7 @@ impl Core {
                 add(tip - (tip - p) * 0.12, tip, CYAN.truncate().extend(glow * 2.0), 2.0);
             }
         }
-        for i in 0..self.world.bodies.len() {
+        for i in 0..if self.vision { 0 } else { self.world.bodies.len() } {
             let c = self.project(self.world.body(i));
             let held = self.world.grabbed == Some(i);
             let r = 0.018 + 0.022 * (self.world.bodies.mu[i] as f32).cbrt() + if held { 0.012 } else { 0.0 };
@@ -417,6 +531,9 @@ impl Core {
             }
         }
         for right in [false, true] {
+            if self.vision && !self.options.skeleton {
+                break;
+            }
             let Some((hand, focus)) = self.shown_hand(right) else { continue };
             let active = hand.pose != Pose::None;
             let color = if active { SILVER.lerp(CYAN, 0.75) } else { SILVER * 0.6 };
@@ -440,6 +557,9 @@ impl Core {
                 ring(&mut add, focus, 0.022, 1.0, CYAN, 1.4);
             }
         }
+        if self.vision {
+            return out;
+        }
         if let (Mode::Reset(p), Some((_, a)), Some((_, b))) =
             (self.gestures.mode, self.shown_hand(false), self.shown_hand(true))
         {
@@ -455,6 +575,87 @@ impl Core {
         out
     }
 
+    /// The object under a pointing finger: the smallest box that contains the fingertip.
+    pub fn pointed(&self) -> Option<usize> {
+        let tip = [false, true].into_iter().filter_map(|r| self.shown_hand(r)).find(|h| h.0.pose == Pose::Point)?;
+        let p = self.to_picture(tip.1);
+        let area = |o: &Object| (o.max - o.min).element_product();
+        (0..self.sight.objects.len())
+            .filter(|&i| {
+                let o = &self.sight.objects[i];
+                p.cmpge(o.min).all() && p.cmple(o.max).all()
+            })
+            .min_by(|&a, &b| area(&self.sight.objects[a]).total_cmp(&area(&self.sight.objects[b])))
+    }
+
+    /// A wireframe that fades with depth, so it sits on the face instead of outlining it, and with
+    /// even light: lines are dimmer where the mesh is dense, or the nose and eyes would glare.
+    /// A soft band of light travels down it.
+    fn face_lines(&self, face: &[Vec3], add: &mut dyn FnMut(Vec2, Vec2, Vec4, f32)) {
+        const IRISES: [usize; 2] = [468, 473];
+        let skin = &face[..IRISES[0]];
+        let span =
+            |v: fn(&Vec3) -> f32| skin.iter().map(v).fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
+        let ((near, far), (top, bottom)) = (span(|p| p.z), span(|p| p.y));
+        let band = (self.clock() / 4.0).fract() * 1.6 - 0.3;
+        let light = |p: Vec3| {
+            let depth = 1.0 - (p.z - near) / (far - near).max(1e-6);
+            let t = ((depth - 0.05) / 0.45).clamp(0.0, 1.0);
+            let shade = t * t * (3.0 - 2.0 * t);
+            let height = (p.y - top) / (bottom - top).max(1e-6);
+            let glow = (-((height - band) / 0.09).powi(2)).exp();
+            (SILVER * 0.42).lerp(CYAN * 0.8, glow) * shade
+        };
+        let at = |p: Vec3| self.to_screen(p.truncate());
+        for &(a, b) in &self.mesh {
+            let long = face[a].distance(face[b]) / (bottom - top).max(1e-6);
+            let color = light((face[a] + face[b]) / 2.0) * (long / 0.075).clamp(0.12, 1.0);
+            if color.w > 0.01 {
+                add(at(face[a]), at(face[b]), color, 0.6);
+            }
+        }
+        let wide = vec2(1.0 / self.view.aspect, 1.0);
+        for iris in IRISES {
+            let c = at(face[iris]);
+            let r = (1..5).map(|i| ((at(face[iris + i]) - c) / wide).length()).sum::<f32>() / 4.0;
+            let around = |i: usize| c + Vec2::from_angle(TAU * i as f32 / 24.0) * r * wide;
+            (0..24).for_each(|i| add(around(i), around(i + 1), CYAN * 0.25, 0.8));
+        }
+    }
+
+    fn vision_lines(&self, add: &mut dyn FnMut(Vec2, Vec2, Vec4, f32)) {
+        let wide = vec2(1.0 / self.view.aspect, 1.0);
+        let m = &self.sight.motion;
+        for (i, &v) in m.cells.iter().enumerate() {
+            let speed = v.length();
+            if speed > 0.06 {
+                let rows = m.cells.len() / m.columns;
+                let at = vec2((i % m.columns) as f32 + 0.5, (i / m.columns) as f32 + 0.5);
+                let from = at / vec2(m.columns as f32, rows as f32);
+                // an eighth of a second of motion
+                let (a, b) = (self.to_screen(from), self.to_screen(from + v.clamp_length_max(1.0) / 8.0));
+                let color = SILVER.lerp(CYAN, (speed * 1.5).min(1.0)) * (0.15 + speed).min(0.8);
+                add(a, b, color, 1.2);
+                add(b.lerp(a, 0.15), b, color * 1.6, 2.4);
+            }
+        }
+        for face in &self.sight.faces {
+            self.face_lines(face, add);
+        }
+        let pointed = self.pointed();
+        for (i, o) in self.sight.objects.iter().enumerate() {
+            let (a, b) = (self.to_screen(o.min), self.to_screen(o.max));
+            let color = if pointed == Some(i) { CYAN * 1.2 } else { SILVER * 0.6 };
+            let arm = ((b - a).abs() / wide).min_element().min(0.3) * 0.25;
+            for (corner, other) in [(a, b), (b, a), (vec2(a.x, b.y), vec2(b.x, a.y)), (vec2(b.x, a.y), vec2(a.x, b.y))]
+            {
+                let d = (other - corner).signum() * arm * wide;
+                add(corner, corner + vec2(d.x, 0.0), color, 1.6);
+                add(corner, corner + vec2(0.0, d.y), color, 1.6);
+            }
+        }
+    }
+
     fn clock(&self) -> f32 {
         ((self.last_hands - self.start) % 1000.0) as f32
     }
@@ -464,9 +665,151 @@ impl Core {
     }
 }
 
+type Area = (Vec2, Vec2);
+
+fn bounds(points: &Landmarks) -> Area {
+    let p = points.map(|p| p.truncate());
+    p.iter().fold((p[0], p[0]), |(a, b), q| (a.min(*q), b.max(*q)))
+}
+
+fn size(a: Area) -> f32 {
+    (a.1 - a.0).max(Vec2::ZERO).element_product()
+}
+
+fn shared(a: Area, b: Area) -> f32 {
+    size((a.0.max(b.0), a.1.min(b.1)))
+}
+
+/// Intersection over union: 1 for the same box, 0 for separate ones.
+fn overlap(a: &Object, b: &Object) -> f32 {
+    let (a, b) = ((a.min, a.max), (b.min, b.max));
+    let both = shared(a, b);
+    both / (size(a) + size(b) - both).max(1e-9)
+}
+
+impl Sight {
+    /// The detector guesses on every frame. Only objects it keeps finding in the same place count.
+    fn confirm(&mut self, mut seen: Vec<Object>, hands: &[Area], sure: f32) {
+        // It takes a hand near the camera for a person, sometimes at 0.9. The hand tracker knows better.
+        seen.retain(|o| {
+            let area = (o.min, o.max);
+            o.name != "person" || !hands.iter().any(|&h| shared(h, area) > 0.35 * size(area))
+        });
+        for s in &mut self.suspects {
+            // an object already on screen may be a little less certain, so it does not flicker
+            let enough = if s.hits >= HITS { sure - 0.15 } else { sure };
+            let same = |o: &Object| o.name == s.object.name && o.score >= enough && overlap(o, &s.object) > 0.3;
+            if let Some(i) = seen.iter().position(same) {
+                s.object = seen.swap_remove(i);
+                (s.hits, s.misses) = (s.hits + 1, 0);
+                s.trust += s.object.score;
+            } else {
+                s.misses += 1;
+            }
+        }
+        self.suspects.retain(|s| s.misses < if s.hits >= HITS { MISSES } else { 1 });
+        self.suspects.extend(seen.into_iter().filter(|o| o.score >= sure).map(|object| Suspect {
+            trust: object.score,
+            object,
+            hits: 1,
+            misses: 0,
+        }));
+        self.suspects.sort_by(|a, b| b.trust.total_cmp(&a.trust));
+        self.targets.1.clear();
+        for s in self.suspects.iter().filter(|s| s.hits >= HITS) {
+            // one thing, one name: the more trusted guess wins
+            if self.targets.1.iter().all(|o| overlap(o, &s.object) < 0.7) {
+                self.targets.1.push(s.object.clone());
+            }
+        }
+    }
+
+    fn glide(&mut self, now: f64, dt: f32, wanted: u8) {
+        let live = |i: usize, bit| wanted & bit != 0 && now - self.heard[i] < FORGET;
+        let (faces, objects, motion) = (live(0, FACES), live(1, OBJECTS), live(2, MOTION));
+        if !faces {
+            self.targets.0.clear();
+        }
+        if !objects {
+            self.targets.1.clear();
+            self.suspects.clear();
+        }
+        if !motion {
+            self.motion = Motion::default();
+        }
+        // Start from whatever was shown nearby, so an outline moves instead of jumping.
+        let ease = |time: f32| 1.0 - (-dt / time).exp();
+        let near = |a: Vec2, b: Vec2| a.distance(b) < 0.12;
+        let old = std::mem::take(&mut self.faces);
+        self.faces = self.targets.0.clone();
+        for face in &mut self.faces {
+            if let Some(from) = old.iter().find(|f| near(f[1].truncate(), face[1].truncate())) {
+                face.iter_mut().zip(from).for_each(|(p, q)| *p = q.lerp(*p, ease(0.03)));
+            }
+        }
+        let old = std::mem::take(&mut self.objects);
+        self.objects = self.targets.1.clone();
+        for o in &mut self.objects {
+            let middle = |o: &Object| (o.min + o.max) / 2.0;
+            if let Some(from) = old.iter().find(|f| f.name == o.name && near(middle(f), middle(o))) {
+                (o.min, o.max) = (from.min.lerp(o.min, ease(0.06)), from.max.lerp(o.max, ease(0.06)));
+            }
+        }
+    }
+}
+
+fn face_edges() -> Vec<(usize, usize)> {
+    let number = |s: &str| s.parse().expect("a landmark number");
+    let edges = include_str!("../assets/face_edges.txt").lines().skip(1).flat_map(|l| l.split(' '));
+    edges.map(|e| e.split_once('-').map(|(a, b)| (number(a), number(b))).expect("a pair")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_edges_stay_inside_the_face() {
+        let mesh = face_edges();
+        assert!(mesh.len() > 1000 && mesh.iter().all(|e| e.0.max(e.1) < crate::tracker::FACE_POINTS));
+    }
+
+    #[test]
+    fn objects_must_be_seen_repeatedly() {
+        let thing =
+            |name: &str, score, x: f32| Object { name: name.into(), score, min: vec2(x, 0.2), max: vec2(x + 0.2, 0.6) };
+        let names = |s: &Sight| s.targets.1.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
+        let mut s = Sight::default();
+        for i in 0..20 {
+            // the cup is really there; the rest is a flicker, a weak guess, a second name and a hand
+            let mut seen = vec![thing("cup", 0.8, 0.1), thing("cat", 0.5, 0.5), thing("vase", 0.7, 0.1)];
+            if i % 3 != 0 {
+                seen.push(thing("dog", 0.9, 0.7));
+            }
+            seen.push(thing("person", 0.93, 0.4));
+            s.confirm(seen, &[(vec2(0.42, 0.25), vec2(0.58, 0.55))], 0.6);
+            assert_eq!(names(&s), if i < 3 { vec![] } else { vec!["cup"] }, "after {i}");
+        }
+        s.confirm(vec![thing("cup", 0.5, 0.1)], &[], 0.6);
+        s.confirm(vec![], &[], 0.6);
+        assert_eq!(names(&s), ["cup"], "a short dip must not flicker");
+        (0..4).for_each(|_| s.confirm(vec![], &[], 0.6));
+        assert!(names(&s).is_empty());
+        (0..5).for_each(|_| s.confirm(vec![thing("person", 0.8, 0.4)], &[(vec2(0.5, 0.5), vec2(0.55, 0.6))], 0.6));
+        assert_eq!(names(&s), ["person"], "a person holding up a hand is still a person");
+    }
+
+    #[test]
+    fn outlines_glide_and_are_forgotten() {
+        let cup = |x: f32| Object { name: "cup".into(), score: 0.9, min: vec2(x, 0.2), max: vec2(x + 0.1, 0.4) };
+        let mut s = Sight { targets: (vec![], vec![cup(0.2)]), heard: [0.0, 1.0, 0.0], ..Default::default() };
+        s.glide(1.0, 0.016, OBJECTS);
+        s.targets.1 = vec![cup(0.25)];
+        s.glide(1.1, 0.016, OBJECTS);
+        assert!((0.201..0.249).contains(&s.objects[0].min.x), "{:?}", s.objects);
+        s.glide(1.0 + FORGET + 0.1, 0.016, OBJECTS);
+        assert!(s.objects.is_empty());
+    }
 
     #[test]
     fn the_tall_frame_is_centred_and_nine_by_sixteen() {
@@ -512,7 +855,7 @@ mod tests {
                     camera_fps: 0.0,
                     hands: hands.into_iter().collect(),
                     size: (0, 0),
-                    grey: vec![],
+                    pixels: vec![],
                 };
                 core.see(t, &frame);
                 core.frame(t, dt, (320, 180), &view, egui::RawInput::default());
@@ -531,5 +874,14 @@ mod tests {
         run(&mut core, 0.5, &|_, u| Some(vec2(-0.9 + 0.3 * u, 0.9)));
         assert_eq!(core.world.grabbed, None);
         assert!(core.view.yaw < yaw - 0.2, "{yaw} -> {}", core.view.yaw);
+
+        // four swipes visit every scene and vision once, and detectors run only in vision
+        let mut stops = Vec::new();
+        for _ in 0..4 {
+            core.turn(1);
+            stops.push((core.vision, core.wanted() != 0));
+        }
+        assert_eq!(stops, [(false, false), (false, false), (true, true), (false, false)]);
+        assert_eq!(core.world.preset, Preset::Orbit);
     }
 }

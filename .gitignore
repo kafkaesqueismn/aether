@@ -1,5 +1,6 @@
 /target
 /.venv
 /assets/*.task
+/assets/*.tflite
 /out
 __pycache__

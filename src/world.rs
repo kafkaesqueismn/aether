@@ -35,10 +35,6 @@ impl Preset {
         }
     }
 
-    pub fn next(self, by: i32) -> Self {
-        Self::ALL[(self as i32 + by).rem_euclid(3) as usize]
-    }
-
     /// Default distance and elevation of the camera.
     pub fn view(self) -> (f32, f32) {
         match self {

@@ -51,8 +51,12 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
     text(r.left_top(), Align2::LEFT_TOP, "A E T H E R", 17.0, WHITE);
     p.line_segment([r.left_top() + vec2(0.0, 30.0), r.left_top() + vec2(250.0, 30.0)], Stroke::new(1.0, HAIR));
     let preset = core.world.preset;
-    text(r.left_top() + vec2(0.0, 38.0), Align2::LEFT_TOP, &format!("PHYSICS / 0{}", preset as u8 + 1), 11.0, DIM);
-    text(r.left_top() + vec2(104.0, 38.0), Align2::LEFT_TOP, preset.name(), 11.0, WHITE);
+    let (mode, scene) = match core.vision {
+        true => ("VISION".to_string(), "LIVE PERCEPTION"),
+        false => (format!("PHYSICS / 0{}", preset as u8 + 1), preset.name()),
+    };
+    text(r.left_top() + vec2(0.0, 38.0), Align2::LEFT_TOP, &mode, 11.0, DIM);
+    text(r.left_top() + vec2(104.0, 38.0), Align2::LEFT_TOP, scene, 11.0, WHITE);
 
     let s = &core.stats;
     let percent = |v: i32| if v < 0 { "n/a".into() } else { format!("{v} %") };
@@ -60,12 +64,20 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
     let mut rows = vec![
         ("RENDER", format!("{:.0} fps", 1000.0 / s.frame_ms.max(0.1))),
         ("FRAME", format!("{:.1} ms", s.frame_ms)),
-        ("PARTICLES", format!("{}", core.gpu.count)),
     ];
+    if !core.vision {
+        rows.push(("PARTICLES", format!("{}", core.gpu.count)));
+    }
+    if core.vision && live {
+        let o = &core.options;
+        for (name, on, ms) in [("FACES", o.mesh, 0), ("OBJECTS", o.objects, 1), ("MOTION", o.motion, 2)] {
+            rows.push((name, if on { format!("{:.1} ms", s.extra_ms[ms]) } else { "off".into() }));
+        }
+    }
     if !narrow {
         rows.extend([
             ("CAMERA", camera_rows(format!("{:.0} fps", s.camera_fps))),
-            ("INFERENCE", camera_rows(format!("{:.1} ms", s.infer_ms))),
+            ("HANDS", camera_rows(format!("{:.1} ms", s.infer_ms))),
             ("FRAME AGE", camera_rows(format!("{:.0} ms", s.latency_ms))),
             ("CPU", percent(s.cpu)),
             ("GPU", percent(s.gpu)),
@@ -77,12 +89,20 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
         text(pos2(r.right(), y), Align2::RIGHT_TOP, value, 11.0, WHITE);
     }
 
-    let mut notes: Vec<String> = preset.equations().iter().map(|s| s.to_string()).collect();
-    if let Some(e) = core.world.energy_error() {
-        notes.push(format!("dE/E   {e:+.1e}"));
-    }
-    if core.world.paused {
-        notes.push("PAUSED".into());
+    let mut notes: Vec<String> = Vec::new();
+    if core.vision {
+        let cells = &core.sight.motion.cells;
+        let moving = cells.iter().filter(|v| v.length() > 0.06).count() * 100 / cells.len().max(1);
+        notes.push(format!("faces {}  hands {}", core.sight.faces.len(), core.gestures.hands.len()));
+        notes.push(format!("objects {}  moving {moving} %", core.sight.objects.len()));
+    } else {
+        notes.extend(preset.equations().iter().map(|s| s.to_string()));
+        if let Some(e) = core.world.energy_error() {
+            notes.push(format!("dE/E   {e:+.1e}"));
+        }
+        if core.world.paused {
+            notes.push("PAUSED".into());
+        }
     }
     for (i, note) in notes.iter().rev().enumerate() {
         let color = if note.starts_with("dE") || note == "PAUSED" { WHITE } else { DIM };
@@ -92,16 +112,25 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
     let to_points = |n: glam::Vec2| {
         pos2(area.left() + (n.x + 1.0) / 2.0 * area.width(), area.top() + (1.0 - n.y) / 2.0 * area.height())
     };
+    if core.vision {
+        perception(core, &text, &p, area, &to_points);
+    }
     for right in [false, true] {
+        if core.vision && !core.options.skeleton {
+            break;
+        }
         let Some((hand, focus)) = core.shown_hand(right) else { continue };
         let on = hand.pose != Pose::None;
         let corner = to_points(focus) + vec2(74.0, -74.0);
         p.line_segment([corner - vec2(20.0, -20.0), corner], Stroke::new(1.0, HAIR));
         p.line_segment([corner, corner + vec2(120.0, 0.0)], Stroke::new(1.0, HAIR));
-        let title = format!("{} {}", if right { "R" } else { "L" }, hand.pose.name());
+        let plain = format!("{:?}", hand.pose).to_uppercase();
+        let name = if core.vision && on { &plain } else { hand.pose.name() };
+        let title = format!("{} {name}", if right { "R" } else { "L" });
         text(corner + vec2(4.0, -4.0), Align2::LEFT_BOTTOM, &title, 12.0, if on { CYAN } else { DIM });
         let well = core.world.wells[right as usize];
         let detail = match hand.pose {
+            _ if core.vision => format!("conf {:.2}  roll {:+.0}", hand.confidence, hand.roll.to_degrees()),
             Pose::Fist | Pose::Palm => format!("mu {:+.2}  conf {:.2}", well.strength, hand.confidence),
             Pose::Point => {
                 let x = core.view.unproject(focus, preset.flat());
@@ -112,6 +141,7 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
         text(corner + vec2(4.0, 5.0), Align2::LEFT_TOP, &detail, 10.0, DIM);
     }
     let state = match core.gestures.mode {
+        _ if core.vision => None,
         Mode::Reset(p) if p < 1.0 => Some("HOLD TO RESET".to_string()),
         Mode::Scale(s) => Some(format!("SCALE  x{s:.2}")),
         Mode::Grab { .. } => Some(match core.world.grabbed {
@@ -123,10 +153,60 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
     if let Some(s) = state {
         text(pos2(area.center().x, r.bottom()), Align2::CENTER_BOTTOM, &s, 13.0, CYAN);
     } else if !narrow {
-        let keys = "TAB tune   C showcase   V 9:16   F field   X camera off";
+        let keys = "1-4 or swipe   TAB tune   C showcase   V 9:16   G colour   F field   X camera off";
         text(pos2(area.center().x, r.bottom()), Align2::CENTER_BOTTOM, keys, 10.0, HAIR.gamma_multiply(1.6));
     }
     panel(core, ctx);
+}
+
+/// Labels for vision mode. All coordinates are fractions of the camera picture.
+fn perception(
+    core: &Core,
+    text: &dyn Fn(Pos2, Align2, &str, f32, Color32),
+    p: &egui::Painter,
+    area: egui::Rect,
+    to_points: &dyn Fn(glam::Vec2) -> Pos2,
+) {
+    let place = |x: f32, y: f32| to_points(core.to_screen(glam::vec2(x, y)));
+    if core.options.coordinates {
+        for i in 1..20 {
+            let (v, long) = (i as f32 / 20.0, i % 4 == 0);
+            let size = if long { 9.0 } else { 5.0 };
+            let (x, y) = (place(v, 0.0).x, place(0.0, v).y);
+            if area.x_range().contains(x) {
+                p.line_segment([pos2(x, area.top()), pos2(x, area.top() + size)], Stroke::new(1.0, DIM));
+            }
+            if area.y_range().contains(y) {
+                p.line_segment([pos2(area.left(), y), pos2(area.left() + size, y)], Stroke::new(1.0, DIM));
+            }
+            if long {
+                text(pos2(x, area.top() + 12.0), Align2::CENTER_TOP, &format!("{v:.1}"), 9.0, DIM);
+                text(pos2(area.left() + 12.0, y), Align2::LEFT_CENTER, &format!("{v:.1}"), 9.0, DIM);
+            }
+        }
+        for right in [false, true] {
+            let Some((hand, _)) = core.shown_hand(right).filter(|_| core.options.skeleton) else { continue };
+            for tip in [4, 8, 12, 16, 20] {
+                let q = hand.points[tip];
+                let at = place(q.x, q.y) + vec2(8.0, -2.0);
+                text(at, Align2::LEFT_BOTTOM, &format!("{:.2} {:.2}", q.x, q.y), 9.0, DIM);
+            }
+        }
+    }
+    let pointed = core.pointed();
+    for (i, o) in core.sight.objects.iter().enumerate() {
+        let color = if pointed == Some(i) { CYAN } else { WHITE };
+        // a box running off the frame keeps its label inside, and clear of the title
+        let corner = place(o.min.x, o.min.y).max(area.left_top() + vec2(32.0, 24.0));
+        let title = corner.x < area.left() + 300.0;
+        let at = if title { corner.max(pos2(corner.x, area.top() + 110.0)) } else { corner };
+        text(at + vec2(8.0, 8.0), Align2::LEFT_TOP, &format!("{}  {:.2}", o.name.to_uppercase(), o.score), 12.0, color);
+        if core.options.coordinates {
+            let size = o.max - o.min;
+            let line = format!("x {:.2}  y {:.2}  w {:.2}  h {:.2}", o.min.x, o.min.y, size.x, size.y);
+            text(at + vec2(8.0, 24.0), Align2::LEFT_TOP, &line, 9.0, DIM);
+        }
+    }
 }
 
 fn panel(core: &mut Core, ctx: &egui::Context) {
@@ -140,6 +220,16 @@ fn panel(core: &mut Core, ctx: &egui::Context) {
         ui.add(Slider::new(&mut o.bloom, 0.0..=2.0).text("bloom"));
         ui.add(Slider::new(&mut count, MIN_PARTICLES..=MAX_PARTICLES).logarithmic(true).text("particles"));
         ui.checkbox(&mut o.auto_quality, "fewer particles when slow");
+        ui.separator();
+        ui.checkbox(&mut o.greyscale, "greyscale camera");
+        ui.label("vision overlays");
+        ui.checkbox(&mut o.mesh, "face mesh");
+        ui.checkbox(&mut o.objects, "objects");
+        ui.add(Slider::new(&mut o.sure, 0.45..=0.95).text("object confidence"));
+        ui.checkbox(&mut o.motion, "motion");
+        ui.checkbox(&mut o.skeleton, "hand skeleton");
+        ui.checkbox(&mut o.edges, "outlines");
+        ui.checkbox(&mut o.coordinates, "coordinates");
         ui.separator();
         ui.label("camera position");
         ui.add(Slider::new(&mut core.calibration.reach, 0.8..=2.5).text("reach"));

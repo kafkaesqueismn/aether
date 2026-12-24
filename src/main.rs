@@ -15,7 +15,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tracker::{Frame, RawHand, Tracker};
+use tracker::{Frame, News, RawHand, Tracker};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -29,6 +29,8 @@ const HELP: &str = "aether [options]
   --demo             scripted hands instead of the camera
   --particles N      default 262144
   --preset 1|2|3     orbital system, three-body well, harmonic shells
+  --vision           start in vision mode
+  --colour           camera picture in colour instead of greyscale
   --portrait         9:16 composition
   --showcase         hide the interface, stronger effects
   --fullscreen       fill the screen instead of a 1920x1080 window
@@ -44,6 +46,8 @@ struct Args {
     demo: bool,
     particles: u32,
     preset: Preset,
+    vision: bool,
+    colour: bool,
     portrait: bool,
     showcase: bool,
     fullscreen: bool,
@@ -62,6 +66,8 @@ impl Args {
             demo: false,
             particles: 1 << 18,
             preset: Preset::Orbit,
+            vision: false,
+            colour: false,
             portrait: false,
             showcase: false,
             fullscreen: false,
@@ -88,6 +94,8 @@ impl Args {
                     let i = v.parse::<usize>().map_err(|_| bad(&v))?;
                     a.preset = *i.checked_sub(1).and_then(|i| Preset::ALL.get(i)).ok_or(bad(&v))?;
                 }
+                "--vision" => a.vision = true,
+                "--colour" => a.colour = true,
                 "--portrait" => a.portrait = true,
                 "--showcase" => a.showcase = true,
                 "--fullscreen" => a.fullscreen = true,
@@ -122,6 +130,8 @@ impl Args {
         if self.preset != Preset::Orbit {
             c.set_preset(self.preset);
         }
+        c.vision = self.vision;
+        c.options.greyscale = !self.colour;
         c
     }
 }
@@ -162,7 +172,7 @@ fn demo(t: f64) -> Vec<RawHand> {
 }
 
 fn synthetic(now: f64, hands: Vec<RawHand>) -> Frame {
-    Frame { captured: now, infer_ms: 0.0, camera_fps: 0.0, hands, size: (0, 0), grey: vec![] }
+    Frame { captured: now, infer_ms: 0.0, camera_fps: 0.0, hands, size: (0, 0), pixels: vec![] }
 }
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -196,15 +206,17 @@ fn shot(args: &Args, file: &str) -> Result<(), Box<dyn Error>> {
     let view = texture.create_view(&Default::default());
     let dt = 1.0 / 60.0;
     if args.source.is_some() {
-        let tracker = Tracker::start(args.source())?;
+        let mut tracker = Tracker::start(args.source())?;
         let begin = unix_time();
         let mut last = begin;
         while last - begin < args.at {
             std::thread::sleep(Duration::from_millis(12));
             let now = unix_time();
-            let (frame, status) = tracker.poll();
-            core.stats.camera = status;
-            if let Some(f) = frame {
+            tracker.ask(core.wanted());
+            let news = tracker.poll();
+            core.stats.camera = news.status;
+            news.found.into_iter().for_each(|(ms, found)| core.notice(now, ms, found));
+            if let Some(f) = news.frame {
                 core.see(now, &f);
             }
             core.frame(now, now - last, args.size, &view, headless_input(args.size, now - begin));
@@ -361,11 +373,15 @@ impl State {
         let now = unix_time();
         let dt = (now - self.last).max(1e-4);
         self.last = now;
-        let (frame, status) = match &self.tracker {
-            Some(t) => t.poll(),
-            None => (None, self.camera_note.clone()),
+        let news = match &mut self.tracker {
+            Some(t) => {
+                t.ask(self.core.wanted());
+                t.poll()
+            }
+            None => News { status: self.camera_note.clone(), ..Default::default() },
         };
-        self.core.stats.camera = status;
+        self.core.stats.camera = news.status;
+        news.found.into_iter().for_each(|(ms, found)| self.core.notice(now, ms, found));
         self.core.stats.cpu = self.load.cpu.load(Relaxed);
         self.core.stats.gpu = self.load.gpu.load(Relaxed);
 
@@ -378,7 +394,7 @@ impl State {
             self.core.see(now, &synthetic(now, vec![hand]));
         } else if args.demo {
             self.core.see(now, &synthetic(now, demo(now - self.started)));
-        } else if let Some(f) = frame {
+        } else if let Some(f) = news.frame {
             self.core.see(now, &f);
         }
         let view = target.texture.create_view(&Default::default());
@@ -398,11 +414,14 @@ impl State {
             KeyCode::Digit1 => c.set_preset(Preset::ALL[0]),
             KeyCode::Digit2 => c.set_preset(Preset::ALL[1]),
             KeyCode::Digit3 => c.set_preset(Preset::ALL[2]),
+            KeyCode::Digit4 => c.vision = true,
             KeyCode::KeyR => c.world.restart(c.world.preset),
             KeyCode::Space => c.world.paused ^= true,
             KeyCode::Tab => o.panel ^= true,
             KeyCode::KeyB => o.backdrop ^= true,
+            KeyCode::KeyF if c.vision => o.motion ^= true,
             KeyCode::KeyF => o.vectors ^= true,
+            KeyCode::KeyG => o.greyscale ^= true,
             KeyCode::KeyH => o.hud ^= true,
             KeyCode::KeyC => o.showcase ^= true,
             KeyCode::KeyV => o.portrait ^= true,

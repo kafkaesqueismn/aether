@@ -4,14 +4,14 @@ Bend a quarter of a million particles with your hands. A webcam tracks them, the
 
 ![A fist pulling a tidal stream out of the disc](docs/orbital.jpg)
 
-**Status:** the Physics mode works. The Vision and Spatial modes are not built yet.
+**Status:** the Physics and Vision modes work. The Spatial mode is not built yet.
 
 ## Run
 
     git clone https://github.com/kafkaesqueismn/kepler
     git clone https://github.com/kafkaesqueismn/aether
     cd aether
-    ./setup.sh               # once: Python environment for the camera, hand model
+    ./setup.sh               # once: Python environment for the camera, models
     cargo run --release      # 1920x1080 window, camera on
 
 Needs Rust, `uv`, a Vulkan GPU, and [Kepler](https://github.com/kafkaesqueismn/kepler) cloned next to this folder, as above. `--fullscreen` fills the screen, `--demo` plays scripted hands without a camera, `--help` lists the rest.
@@ -24,18 +24,35 @@ Needs Rust, `uv`, a Vulkan GPU, and [Kepler](https://github.com/kafkaesqueismn/k
 | pinch on empty space | turn the view, by dragging or twisting the wrist |
 | two pinches | zoom |
 | point | read the field strength at the fingertip |
-| fast sideways swipe | next scene |
+| fast sideways swipe | next scene; vision comes after the third |
 | two open palms, held | reset |
 
 | key | | key | |
 |---|---|---|---|
 | `X` | camera off and on | `C` | showcase: no interface, stronger effects |
-| `1` `2` `3` | scene | `V` | 9:16 frame |
-| `R` `Space` | reset, pause | `F` | field vectors |
-| `+` `-` | particle count | `B` `H` | camera picture, interface |
+| `1` `2` `3` `4` | scene, vision | `V` | 9:16 frame |
+| `R` `Space` | reset, pause | `F` | field vectors, or motion in vision |
+| `+` `-` | particle count | `B` `G` `H` | camera picture, greyscale or colour, interface |
 | `Tab` | tuning panel | `F11` `Esc` | fullscreen, quit |
 
 Without a camera: left mouse button is a fist, right is a palm, middle is a pinch.
+
+## Vision mode
+
+Your camera picture with what the computer finds in it: face mesh, hand skeletons, objects with confidence scores, optical flow, outlines and coordinates. Point at an object to highlight it. `Tab` switches each layer on or off and sets how sure it must be about objects. Faces are outlined only: nothing identifies or remembers a person.
+
+Detectors guess, so guesses are filtered. An object must be found four times in a row in the same place, a hand near the camera is not a person, and motion counts only where the picture changed by more than its noise. In a dark, grainy picture that hides some real motion.
+
+Each detector has its own thread and skips frames it cannot keep up with. Measured on a Ryzen 5 5500 with a 720p, 30 fps test video, without the renderer:
+
+| | results per second | time each |
+|---|---|---|
+| hands | 29.2 | 29.3 ms |
+| faces | 29.8 | 21.6 ms |
+| objects | 19.0 | 52.5 ms |
+| motion | 29.7 | 6.7 ms |
+
+Together they use about 5 CPU cores, against 2 in physics mode, where only hands run.
 
 ## How it works
 
@@ -56,7 +73,7 @@ A palm is a negative `mu`. Steps are drift-kick-drift leapfrog, second order and
 
 The scenes: a disc on circular orbits with two companions, the figure-eight three-body orbit inside a disc, and shells of randomly tilted circular orbits in a harmonic trap, which keep their shape until you touch them.
 
-`cargo test` runs the real shader and checks its order of convergence, energy and angular momentum on an eccentric orbit, and agreement with the CPU field. Gesture tests use landmarks from real photos.
+`cargo test` runs the real shader and checks its order of convergence, energy and angular momentum on an eccentric orbit, and agreement with the CPU field. `.venv/bin/python tests/motion_test.py` checks for motion that is not there. Gesture tests use landmarks from real photos.
 
 ![Field vectors between a repelling and an attracting hand](docs/field.jpg)
 
@@ -85,8 +102,9 @@ Everything runs locally. Pictures and landmarks travel over a pipe between two p
 - The pinch threshold has not been measured on photos of real pinches. Adjust it in `gesture.rs`.
 - "Frame age" starts when the picture reaches the program. Camera exposure and the display add more.
 - Tuning is not saved between runs.
+- Object detection uses a small, fast model (EfficientDet-Lite0) that knows 80 everyday things and still makes mistakes.
 - MediaPipe is pinned to 0.10.35: version 1.5.0 was killed while loading the model on the development machine, cause unknown.
 
 ## Credits
 
-Written by Claude (Anthropic). Hand model: MediaPipe (Apache 2.0). Test landmarks come from MediaPipe's sample photos. Font: JetBrains Mono (OFL), Nerd Fonts build.
+Written by Claude (Anthropic). Models and face mesh layout: MediaPipe (Apache 2.0). Test landmarks come from MediaPipe's sample photos. Font: JetBrains Mono (OFL), Nerd Fonts build.

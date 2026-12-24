@@ -8,7 +8,7 @@ pub const MAX_SOURCES: usize = 8;
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const STEP_STRIDE: u64 = 256;
 const BLOOM_LEVELS: u32 = 6;
-const MAX_LINES: usize = 4096;
+const MAX_LINES: usize = 8192;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -61,13 +61,19 @@ pub struct Post {
     pub bloom: f32,
     pub backdrop: f32,
     pub time: f32,
-    pub pad: f32,
+    /// Strength of the glowing outlines on the camera picture.
+    pub edges: f32,
+    /// 1 for a colour picture, 0 for grey.
+    pub colour: f32,
+    pub pad: [f32; 3],
 }
 
 pub struct Scene<'a> {
     pub steps: &'a [Step],
     pub camera: Camera,
     pub post: Post,
+    /// False skips drawing the particles. Old trails still fade.
+    pub particles: bool,
     pub lines: &'a [Line],
     /// Share of the trails that survives this frame.
     pub decay: f32,
@@ -275,7 +281,7 @@ impl Gpu {
         let sim_in = Self::bind_sim(&device, &sim, &particles, &home, &steps);
         let draw_in = bind(&device, &draw_layout, &[camera.as_entire_binding(), particles.as_entire_binding()]);
         let line_in = bind(&device, &line_layout, &[camera.as_entire_binding()]);
-        let picture = Self::picture_texture(&device, (1, 1));
+        let picture = Self::picture_texture(&device, (1, 1), false);
         let targets = Self::targets(&device, &source_layout, &sampler, (64, 64));
         let compose_in = Self::bind_compose(&device, &compose, &targets, &picture, &post);
         Gpu {
@@ -356,14 +362,14 @@ impl Gpu {
         )
     }
 
-    fn picture_texture(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::Texture {
+    fn picture_texture(device: &wgpu::Device, (width, height): (u32, u32), colour: bool) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("camera picture"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: if colour { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::R8Unorm },
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         })
@@ -421,15 +427,24 @@ impl Gpu {
         }
     }
 
-    pub fn set_picture(&mut self, size: (u32, u32), grey: &[u8]) {
-        if (self.picture.width(), self.picture.height()) != size {
-            self.picture = Self::picture_texture(&self.device, size);
+    fn colour(&self) -> bool {
+        self.picture.format() == wgpu::TextureFormat::Rgba8Unorm
+    }
+
+    pub fn set_picture(&mut self, size: (u32, u32), pixels: &[u8]) {
+        let colour = pixels.len() as u32 == size.0 * size.1 * 4;
+        if (self.picture.width(), self.picture.height()) != size || self.colour() != colour {
+            self.picture = Self::picture_texture(&self.device, size, colour);
             self.compose_in = Self::bind_compose(&self.device, &self.compose, &self.targets, &self.picture, &self.post);
         }
         self.queue.write_texture(
             self.picture.as_image_copy(),
-            grey,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.0), rows_per_image: None },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.0 * if colour { 4 } else { 1 }),
+                rows_per_image: None,
+            },
             self.picture.size(),
         );
     }
@@ -460,7 +475,11 @@ impl Gpu {
         }
         let lines = &scene.lines[..scene.lines.len().min(MAX_LINES)];
         self.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(&scene.camera));
-        self.queue.write_buffer(&self.post, 0, bytemuck::bytes_of(&scene.post));
+        self.queue.write_buffer(
+            &self.post,
+            0,
+            bytemuck::bytes_of(&Post { colour: self.colour() as u8 as f32, ..scene.post }),
+        );
         self.queue.write_buffer(&self.lines, 0, bytemuck::cast_slice(lines));
         self.simulate(encoder, scene.steps);
 
@@ -475,7 +494,7 @@ impl Gpu {
             pass.draw(0..3, 0..1);
             pass.set_pipeline(&self.draw);
             pass.set_bind_group(0, &self.draw_in, &[]);
-            pass.draw(0..6, 0..self.count);
+            pass.draw(0..6, 0..if scene.particles { self.count } else { 0 });
         }
         {
             let mut pass = begin(encoder, &t.scene, clear);
