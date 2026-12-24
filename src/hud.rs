@@ -1,6 +1,7 @@
 //! Text and the tuning panel. Everything glowing is drawn by the GPU instead.
-use crate::core::{Core, MAX_PARTICLES, MIN_PARTICLES};
+use crate::core::{Core, MAX_PARTICLES, MIN_PARTICLES, Stage};
 use crate::gesture::{Mode, Pose};
+use crate::spatial::{Object, lat_lon};
 use egui::{Align2, Color32, FontId, Pos2, Stroke, pos2, vec2};
 
 const WHITE: Color32 = Color32::from_rgb(226, 232, 238);
@@ -51,9 +52,10 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
     text(r.left_top(), Align2::LEFT_TOP, "A E T H E R", 17.0, WHITE);
     p.line_segment([r.left_top() + vec2(0.0, 30.0), r.left_top() + vec2(250.0, 30.0)], Stroke::new(1.0, HAIR));
     let preset = core.world.preset;
-    let (mode, scene) = match core.vision {
-        true => ("VISION".to_string(), "LIVE PERCEPTION"),
-        false => (format!("PHYSICS / 0{}", preset as u8 + 1), preset.name()),
+    let (mode, scene) = match core.stage {
+        Stage::Physics => (format!("PHYSICS / 0{}", preset as u8 + 1), preset.name()),
+        Stage::Vision => ("VISION".to_string(), "LIVE PERCEPTION"),
+        Stage::Spatial => (format!("SPATIAL / 0{}", core.spatial.object as u8 + 1), core.spatial.object.name()),
     };
     text(r.left_top() + vec2(0.0, 38.0), Align2::LEFT_TOP, &mode, 11.0, DIM);
     text(r.left_top() + vec2(104.0, 38.0), Align2::LEFT_TOP, scene, 11.0, WHITE);
@@ -65,10 +67,10 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
         ("RENDER", format!("{:.0} fps", 1000.0 / s.frame_ms.max(0.1))),
         ("FRAME", format!("{:.1} ms", s.frame_ms)),
     ];
-    if !core.vision {
+    if !core.vision() {
         rows.push(("PARTICLES", format!("{}", core.gpu.count)));
     }
-    if core.vision && live {
+    if core.vision() && live {
         let o = &core.options;
         for (name, on, ms) in [("FACES", o.mesh, 0), ("OBJECTS", o.objects, 1), ("MOTION", o.motion, 2)] {
             rows.push((name, if on { format!("{:.1} ms", s.extra_ms[ms]) } else { "off".into() }));
@@ -90,11 +92,14 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
     }
 
     let mut notes: Vec<String> = Vec::new();
-    if core.vision {
+    if core.vision() {
         let cells = &core.sight.motion.cells;
         let moving = cells.iter().filter(|v| v.length() > 0.06).count() * 100 / cells.len().max(1);
         notes.push(format!("faces {}  hands {}", core.sight.faces.len(), core.gestures.hands.len()));
         notes.push(format!("objects {}  moving {moving} %", core.sight.objects.len()));
+    } else if core.stage == Stage::Spatial {
+        notes.extend(core.spatial.object.notes().iter().map(|s| s.to_string()));
+        notes.push(format!("scale {:.2}", core.spatial.scale));
     } else {
         notes.extend(preset.equations().iter().map(|s| s.to_string()));
         if let Some(e) = core.world.energy_error() {
@@ -112,11 +117,11 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
     let to_points = |n: glam::Vec2| {
         pos2(area.left() + (n.x + 1.0) / 2.0 * area.width(), area.top() + (1.0 - n.y) / 2.0 * area.height())
     };
-    if core.vision {
+    if core.vision() {
         perception(core, &text, &p, area, &to_points);
     }
     for right in [false, true] {
-        if core.vision && !core.options.skeleton {
+        if core.vision() && !core.options.skeleton {
             break;
         }
         let Some((hand, focus)) = core.shown_hand(right) else { continue };
@@ -125,13 +130,22 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
         p.line_segment([corner - vec2(20.0, -20.0), corner], Stroke::new(1.0, HAIR));
         p.line_segment([corner, corner + vec2(120.0, 0.0)], Stroke::new(1.0, HAIR));
         let plain = format!("{:?}", hand.pose).to_uppercase();
-        let name = if core.vision && on { &plain } else { hand.pose.name() };
+        let name = if core.vision() && on { &plain } else { hand.pose.name() };
         let title = format!("{} {name}", if right { "R" } else { "L" });
         text(corner + vec2(4.0, -4.0), Align2::LEFT_BOTTOM, &title, 12.0, if on { CYAN } else { DIM });
         let well = core.world.wells[right as usize];
         let detail = match hand.pose {
-            _ if core.vision => format!("conf {:.2}  roll {:+.0}", hand.confidence, hand.roll.to_degrees()),
+            _ if core.vision() => format!("conf {:.2}  roll {:+.0}", hand.confidence, hand.roll.to_degrees()),
             Pose::Fist | Pose::Palm => format!("mu {:+.2}  conf {:.2}", well.strength, hand.confidence),
+            Pose::Point if core.stage == Stage::Spatial => match core.spatial.pick(&core.view, focus) {
+                Some(p) if core.spatial.object == Object::Earth => {
+                    let (lat, lon) = lat_lon(p);
+                    let (ns, ew) = (if lat < 0.0 { "S" } else { "N" }, if lon < 0.0 { "W" } else { "E" });
+                    format!("{:.1} {ns}  {:.1} {ew}", lat.abs(), lon.abs())
+                }
+                Some(p) => format!("{:+.2} {:+.2} {:+.2}", p.x, p.y, p.z),
+                None => "nothing there".into(),
+            },
             Pose::Point => {
                 let x = core.view.unproject(focus, preset.flat());
                 format!("|a| {:.3}  at {:+.2} {:+.2} {:+.2}", core.world.field(x).length(), x.x, x.y, x.z)
@@ -141,8 +155,12 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
         text(corner + vec2(4.0, 5.0), Align2::LEFT_TOP, &detail, 10.0, DIM);
     }
     let state = match core.gestures.mode {
-        _ if core.vision => None,
+        _ if core.vision() => None,
         Mode::Reset(p) if p < 1.0 => Some("HOLD TO RESET".to_string()),
+        Mode::Scale(_) if core.stage == Stage::Spatial => Some(format!("SCALE  x{:.2}", core.spatial.scale)),
+        Mode::Grab { .. } if core.stage == Stage::Spatial => {
+            Some(if core.on_object { "SPIN" } else { "ORBIT VIEW" }.into())
+        }
         Mode::Scale(s) => Some(format!("SCALE  x{s:.2}")),
         Mode::Grab { .. } => Some(match core.world.grabbed {
             Some(i) => format!("BODY {i}  mu {:.3}", core.world.bodies.mu[i]),
@@ -153,7 +171,7 @@ pub fn draw(core: &mut Core, ctx: &egui::Context, at: [u32; 4]) {
     if let Some(s) = state {
         text(pos2(area.center().x, r.bottom()), Align2::CENTER_BOTTOM, &s, 13.0, CYAN);
     } else if !narrow {
-        let keys = "1-4 or swipe   TAB tune   C showcase   V 9:16   G colour   F field   X camera off";
+        let keys = "swipe or M mode   flick up or 1-5 scene   TAB tune   C showcase   V 9:16   G colour   F field   X camera off";
         text(pos2(area.center().x, r.bottom()), Align2::CENTER_BOTTOM, keys, 10.0, HAIR.gamma_multiply(1.6));
     }
     panel(core, ctx);
@@ -222,6 +240,10 @@ fn panel(core: &mut Core, ctx: &egui::Context) {
         ui.checkbox(&mut o.auto_quality, "fewer particles when slow");
         ui.separator();
         ui.checkbox(&mut o.greyscale, "greyscale camera");
+        ui.checkbox(&mut o.mirrored, "swap left and right");
+        ui.checkbox(&mut core.spatial.wire, "wireframe objects");
+        ui.checkbox(&mut core.spatial.grid, "grid and axes");
+        ui.separator();
         ui.label("vision overlays");
         ui.checkbox(&mut o.mesh, "face mesh");
         ui.checkbox(&mut o.objects, "objects");

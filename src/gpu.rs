@@ -8,7 +8,7 @@ pub const MAX_SOURCES: usize = 8;
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const STEP_STRIDE: u64 = 256;
 const BLOOM_LEVELS: u32 = 6;
-const MAX_LINES: usize = 8192;
+const MAX_LINES: usize = 16384;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -26,6 +26,11 @@ pub struct Step {
     pub trap: f32,
     pub morph: f32,
     pub count: u32,
+    /// Above zero, particles are tied to their home by a spring of this strength.
+    pub spring: f32,
+    pub damping: f32,
+    pub time: f32,
+    pub pad: f32,
     pub softening: [[f32; 4]; 2],
     pub sources: [Vec4; MAX_SOURCES],
 }
@@ -41,6 +46,23 @@ pub struct Camera {
     pub gain: f32,
     pub speed: f32,
     pub distance: f32,
+    /// 1 for objects: colour from the particle, light from its depth within `size`.
+    pub solid: f32,
+    pub size: f32,
+    pub pad: [f32; 2],
+}
+
+impl Step {
+    /// Adds point masses: position and mu, with the softening squared.
+    pub fn with(mut self, sources: &[(Vec4, f32)]) -> Self {
+        assert!(sources.len() <= MAX_SOURCES);
+        self.count = sources.len() as u32;
+        for (i, &(source, softening)) in sources.iter().enumerate() {
+            self.sources[i] = source;
+            self.softening[i / 4][i % 4] = softening;
+        }
+        self
+    }
 }
 
 /// A glowing line between two screen points (-1..1, y up).
@@ -627,6 +649,23 @@ mod tests {
             let (cpu, gpu) = (w.field(*p), o.vel / step.dt);
             assert!((cpu - gpu).length() < 1e-3 * cpu.length(), "{cpu} vs {gpu}");
         }
+    }
+
+    #[test]
+    fn torn_objects_heal_and_orbiting_parts_keep_their_place() {
+        let spring = Step { spring: 30.0, damping: 7.0, dt: 1.0 / 240.0, ..Default::default() };
+        let still = [at(vec3(0.0, 1.0, 0.0), Vec3::ZERO)];
+        let palm = spring.with(&[(vec4(0.0, 1.1, 0.0, -1.5), 0.0169)]);
+        let pushed = run(&still, palm, 240)[0].pos;
+        assert!(pushed.distance(still[0].pos) > 0.15, "{pushed}");
+        // the same shader, now without the hand, starting a metre from home
+        let away = Particle { vel: vec3(0.0, 3.0, 0.0), ..still[0] };
+        assert!(run(&[away], spring, 480)[0].pos.distance(still[0].pos) < 0.02);
+        // home.vel.x is a turning rate: a quarter turn from +z ends at +x
+        let planet = [at(Vec3::Z, vec3(1.0, 0.0, 0.0))];
+        let turned = Step { morph: 1.0, spring: 30.0, time: std::f32::consts::FRAC_PI_2, ..Default::default() };
+        let p = run(&planet, turned, 1)[0];
+        assert!(p.pos.distance(Vec3::X) < 1e-5 && p.vel == Vec3::ZERO, "{p:?}");
     }
 
     #[test]

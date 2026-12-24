@@ -2,6 +2,7 @@ mod core;
 mod gesture;
 mod gpu;
 mod hud;
+mod spatial;
 mod telemetry;
 mod tracker;
 mod world;
@@ -11,6 +12,7 @@ use egui_wgpu::wgpu;
 use egui_winit::winit;
 use gesture::{Pose, posed};
 use glam::{Vec2, vec2};
+use spatial::Object;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -30,6 +32,8 @@ const HELP: &str = "aether [options]
   --particles N      default 262144
   --preset 1|2|3     orbital system, three-body well, harmonic shells
   --vision           start in vision mode
+  --spatial 1-5      start with an object: earth, system, klein bottle, trefoil, icosahedron
+  --wire             objects as wireframes
   --colour           camera picture in colour instead of greyscale
   --portrait         9:16 composition
   --showcase         hide the interface, stronger effects
@@ -48,6 +52,8 @@ struct Args {
     preset: Preset,
     vision: bool,
     colour: bool,
+    spatial: Option<Object>,
+    wire: bool,
     portrait: bool,
     showcase: bool,
     fullscreen: bool,
@@ -68,6 +74,8 @@ impl Args {
             preset: Preset::Orbit,
             vision: false,
             colour: false,
+            spatial: None,
+            wire: false,
             portrait: false,
             showcase: false,
             fullscreen: false,
@@ -95,6 +103,12 @@ impl Args {
                     a.preset = *i.checked_sub(1).and_then(|i| Preset::ALL.get(i)).ok_or(bad(&v))?;
                 }
                 "--vision" => a.vision = true,
+                "--spatial" => {
+                    let v = value()?;
+                    let i = v.parse::<usize>().map_err(|_| bad(&v))?;
+                    a.spatial = Some(*i.checked_sub(1).and_then(|i| Object::ALL.get(i)).ok_or(bad(&v))?);
+                }
+                "--wire" => a.wire = true,
                 "--colour" => a.colour = true,
                 "--portrait" => a.portrait = true,
                 "--showcase" => a.showcase = true,
@@ -130,7 +144,13 @@ impl Args {
         if self.preset != Preset::Orbit {
             c.set_preset(self.preset);
         }
-        c.vision = self.vision;
+        if self.vision {
+            c.stage = core::Stage::Vision;
+        }
+        if let Some(object) = self.spatial {
+            c.set_object(object);
+        }
+        c.spatial.wire = self.wire;
         c.options.greyscale = !self.colour;
         c
     }
@@ -411,17 +431,22 @@ impl State {
         let o = &mut c.options;
         match key {
             KeyCode::Escape => return false,
-            KeyCode::Digit1 => c.set_preset(Preset::ALL[0]),
-            KeyCode::Digit2 => c.set_preset(Preset::ALL[1]),
-            KeyCode::Digit3 => c.set_preset(Preset::ALL[2]),
-            KeyCode::Digit4 => c.vision = true,
-            KeyCode::KeyR => c.world.restart(c.world.preset),
+            KeyCode::Digit1 => c.pick_scene(0),
+            KeyCode::Digit2 => c.pick_scene(1),
+            KeyCode::Digit3 => c.pick_scene(2),
+            KeyCode::Digit4 => c.pick_scene(3),
+            KeyCode::Digit5 => c.pick_scene(4),
+            KeyCode::KeyM => c.turn(1),
+            KeyCode::KeyW => c.spatial.wire ^= true,
+            KeyCode::KeyN => c.spatial.grid ^= true,
+            KeyCode::KeyR => c.reset(),
             KeyCode::Space => c.world.paused ^= true,
             KeyCode::Tab => o.panel ^= true,
             KeyCode::KeyB => o.backdrop ^= true,
-            KeyCode::KeyF if c.vision => o.motion ^= true,
+            KeyCode::KeyF if c.stage == core::Stage::Vision => o.motion ^= true,
             KeyCode::KeyF => o.vectors ^= true,
             KeyCode::KeyG => o.greyscale ^= true,
+            KeyCode::KeyL => o.mirrored ^= true,
             KeyCode::KeyH => o.hud ^= true,
             KeyCode::KeyC => o.showcase ^= true,
             KeyCode::KeyV => o.portrait ^= true,

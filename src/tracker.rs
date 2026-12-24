@@ -33,6 +33,8 @@ pub const OBJECTS: u8 = 2;
 pub const MOTION: u8 = 4;
 /// Not a detector: send the picture in colour.
 pub const COLOUR: u8 = 8;
+/// The camera mirrors its own picture, so undo that first.
+pub const MIRRORED: u8 = 16;
 
 /// A detection, in the same mirrored picture coordinates as the hands.
 #[derive(Clone, Debug, PartialEq)]

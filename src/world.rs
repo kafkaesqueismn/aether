@@ -1,6 +1,6 @@
 //! The physics scene. Kepler integrates the few massive bodies in f64; the GPU integrates the
 //! particles as massless tracers in the field those bodies and the hands create.
-use crate::gpu::{MAX_SOURCES, Particle, Step};
+use crate::gpu::{Particle, Step};
 use glam::{DVec3, Vec2, Vec3, Vec4, vec3};
 use kepler::{Direct, Method, Stepper, System, chaos};
 
@@ -129,19 +129,23 @@ fn circular_speed(mu: f64, r: f64, eps: f64) -> f64 {
 }
 
 /// xorshift64*: a few lines, and the same start every time.
-struct Rng(u64);
+pub struct Rng(u64);
 
 impl Rng {
-    fn unit(&mut self) -> f64 {
+    /// The seed must not be zero.
+    pub fn new(seed: u64) -> Self {
+        Rng(seed.max(1))
+    }
+    pub fn unit(&mut self) -> f64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
     }
-    fn normal(&mut self) -> f64 {
+    pub fn normal(&mut self) -> f64 {
         (-2.0 * (1.0 - self.unit()).ln()).sqrt() * (std::f64::consts::TAU * self.unit()).cos()
     }
-    fn direction(&mut self) -> DVec3 {
+    pub fn direction(&mut self) -> DVec3 {
         let z = 2.0 * self.unit() - 1.0;
         let (sin, cos) = (self.unit() * std::f64::consts::TAU).sin_cos();
         let r = (1.0 - z * z).sqrt();
@@ -232,14 +236,19 @@ impl World {
         }
     }
 
-    /// Advances the bodies by `dt` and returns the matching particle steps for the GPU.
-    pub fn advance(&mut self, dt: f64) -> Vec<Step> {
+    /// Moves the wells towards where the hands want them.
+    pub fn follow_hands(&mut self, dt: f64) {
         let ease = 1.0 - (-dt / 0.09).exp() as f32;
         for (w, want) in self.wells.iter_mut().zip(self.wanted) {
             // a well that is off starts at the hand instead of sliding in from its old place
             w.at = if w.strength.abs() < 0.02 { want.at } else { w.at.lerp(want.at, ease.max(0.3)) };
             w.strength += (want.strength - w.strength) * ease;
         }
+    }
+
+    /// Advances the bodies by `dt` and returns the matching particle steps for the GPU.
+    pub fn advance(&mut self, dt: f64) -> Vec<Step> {
+        self.follow_hands(dt);
         if self.morph_left > 0.0 {
             self.morph_left -= dt;
             let last = self.morph_left <= 0.0;
@@ -281,19 +290,17 @@ impl World {
         let bodies = (0..self.bodies.len()).map(|i| {
             (single(self.bodies.pos[i]).extend(self.bodies.mu[i] as f32), (BODY_SOFTENING * BODY_SOFTENING) as f32)
         });
-        let hands = self.wells.iter().filter(|w| w.strength.abs() > 1e-3);
-        bodies.chain(hands.map(|w| (w.at.extend(w.strength), HAND_SOFTENING * HAND_SOFTENING))).collect()
+        bodies.chain(Self::hands(&self.wells)).collect()
+    }
+
+    /// The hands' share of `sources`.
+    pub fn hands(wells: &[Well]) -> Vec<(Vec4, f32)> {
+        let on = wells.iter().filter(|w| w.strength.abs() > 1e-3);
+        on.map(|w| (w.at.extend(w.strength), HAND_SOFTENING * HAND_SOFTENING)).collect()
     }
 
     fn step(&self, dt: f32) -> Step {
-        let list = self.sources();
-        let mut s = Step { dt, trap: self.preset.trap(), count: list.len() as u32, ..Default::default() };
-        assert!(list.len() <= MAX_SOURCES);
-        for (i, (source, softening)) in list.into_iter().enumerate() {
-            s.sources[i] = source;
-            s.softening[i / 4][i % 4] = softening;
-        }
-        s
+        Step { dt, trap: self.preset.trap(), ..Default::default() }.with(&self.sources())
     }
 
     /// Acceleration at a point: the same formula as `accel` in sim.wgsl, for vectors and the probe.
@@ -317,6 +324,13 @@ pub struct View {
 pub const HALF_FOV_TAN: f32 = 0.364; // 40 degrees top to bottom
 
 impl View {
+    /// Right, up and forward.
+    pub fn axes(&self) -> [Vec3; 3] {
+        let forward = -self.eye().normalize();
+        let right = forward.cross(Vec3::Y).normalize();
+        [right, right.cross(forward), forward]
+    }
+
     pub fn eye(&self) -> Vec3 {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
@@ -336,9 +350,7 @@ impl View {
     /// The scene point under a screen position (-1..1, y up), on the plane being worked on.
     pub fn unproject(&self, ndc: Vec2, flat: bool) -> Vec3 {
         let eye = self.eye();
-        let forward = -eye.normalize();
-        let right = forward.cross(Vec3::Y).normalize();
-        let up = right.cross(forward);
+        let [right, up, forward] = self.axes();
         let ray = forward + right * ndc.x * HALF_FOV_TAN * self.aspect + up * ndc.y * HALF_FOV_TAN;
         let normal = if flat { Vec3::Y } else { forward };
         let along = -eye.dot(normal) / ray.dot(normal);

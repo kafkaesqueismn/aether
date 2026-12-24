@@ -8,6 +8,9 @@ struct Camera {
     gain: f32,
     speed: f32,     // speed drawn in full cyan
     distance: f32,
+    solid: f32,     // 1 for objects, 0 for free particles
+    size: f32,      // radius of the object
+    pad: vec2f,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<storage, read> particles: array<Particle>;
@@ -47,7 +50,12 @@ fn particle(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> O
     o.local = vec2f(c.x * (len * 0.5 + r), c.y * r) / r;
     o.half_length = len * 0.5 / r;
     // the same light spread over a longer streak
-    o.color = ramp(length(p.vel) / camera.speed) * camera.gain * (0.35 + 1.3 * p.seed * p.seed) / (1.0 + 0.6 * len / r);
+    // An object's own colour, dimmer at the back. Torn particles flash cyan.
+    let front = 0.12 + 0.88 * smoothstep(camera.distance + camera.size, camera.distance - 0.6 * camera.size, a.w);
+    let own = select(vec3f(0.62, 0.72, 0.82), vec3f(0.10, 0.55, 0.75), p.pad < 0.0) * abs(p.pad) * front;
+    let torn = mix(own, vec3f(0.16, 0.86, 1.15), smoothstep(0.4, 2.5, length(p.vel)));
+    let color = mix(ramp(length(p.vel) / camera.speed), torn, camera.solid);
+    o.color = color * camera.gain * (0.35 + 1.3 * p.seed * p.seed) / (1.0 + 0.6 * len / r);
     return o;
 }
 

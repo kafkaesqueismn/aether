@@ -2,10 +2,11 @@
 //! The window, the screenshots and the benchmark all go through `Core::frame`.
 use crate::gesture::{Event, Gestures, Hand, Mode, Pose};
 use crate::gpu::{self, Camera, Gpu, Line, Post, Scene};
-use crate::tracker::{COLOUR, FACES, Found, Frame, Landmarks, MOTION, Motion, OBJECTS, Object};
-use crate::world::{Preset, View, Well, World};
+use crate::spatial::{Object, Spatial};
+use crate::tracker::{COLOUR, FACES, Found, Frame, Landmarks, MIRRORED, MOTION, Motion, OBJECTS, Object as Seen};
+use crate::world::{HALF_FOV_TAN, Preset, View, Well, World};
 use egui_wgpu::wgpu;
-use glam::{Vec2, Vec3, Vec4, vec2, vec4};
+use glam::{Quat, Vec2, Vec3, Vec4, vec2, vec4};
 use std::f32::consts::TAU;
 
 pub const MIN_PARTICLES: u32 = 1 << 15;
@@ -23,6 +24,8 @@ pub struct Calibration {
 pub struct Options {
     pub backdrop: bool,
     pub greyscale: bool,
+    /// The camera already mirrors its picture, which swaps left and right hands.
+    pub mirrored: bool,
     pub vectors: bool,
     pub hud: bool,
     pub showcase: bool,
@@ -56,20 +59,27 @@ pub struct Stats {
     pub camera: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Physics,
+    Vision,
+    Spatial,
+}
+
 /// What the optional detectors last reported, gliding between reports. Gone after `FORGET` seconds.
 #[derive(Default)]
 pub struct Sight {
     pub faces: Vec<Vec<Vec3>>,
-    pub objects: Vec<Object>,
+    pub objects: Vec<Seen>,
     pub motion: Motion,
-    targets: (Vec<Vec<Vec3>>, Vec<Object>),
+    targets: (Vec<Vec<Vec3>>, Vec<Seen>),
     heard: [f64; 3],
     suspects: Vec<Suspect>,
 }
 
 /// An object that has to be seen repeatedly before it counts.
 struct Suspect {
-    object: Object,
+    object: Seen,
     hits: u32,
     misses: u32,
     /// Sum of its scores, so a long-standing name is not swapped for a passing one.
@@ -77,10 +87,10 @@ struct Suspect {
 }
 
 /// Detections in a row before an object is shown (about 0.2 s), and misses before it goes.
-const HITS: u32 = 4;
-const MISSES: u32 = 4;
+const HITS: u32 = 3;
+const MISSES: u32 = 3;
 
-const FORGET: f64 = 0.6;
+const FORGET: f64 = 1.0;
 
 pub struct Core {
     pub gpu: Gpu,
@@ -94,8 +104,17 @@ pub struct Core {
     ui: egui_wgpu::Renderer,
     picture_aspect: f32,
     shown: [Option<Landmarks>; 2],
-    /// Vision mode instead of physics.
-    pub vision: bool,
+    pub stage: Stage,
+    pub spatial: Spatial,
+    /// How far the picture has turned from free particles into an object, 0..1.
+    solid: f32,
+    /// Seconds left of moving the camera to `rest` (distance, pitch) after a change of scene.
+    settle: f32,
+    rest: (f32, f32),
+    /// Whether the grabbing hand took the object or the empty space around it.
+    pub on_object: bool,
+    /// Middle and difference of two pinching hands last frame.
+    pair: Option<(Vec2, Vec2)>,
     /// 0 in physics, 1 in vision, in between while changing over.
     blend: f32,
     pub sight: Sight,
@@ -140,6 +159,7 @@ impl Core {
             options: Options {
                 backdrop: true,
                 greyscale: true,
+                mirrored: false,
                 vectors: false,
                 hud: true,
                 showcase: false,
@@ -155,14 +175,20 @@ impl Core {
                 motion: true,
                 edges: true,
                 coordinates: true,
-                sure: 0.6,
+                sure: 0.7,
             },
             stats: Stats { cpu: -1, gpu: -1, ..Default::default() },
             ctx,
             ui,
             picture_aspect: 16.0 / 9.0,
             shown: [None, None],
-            vision: false,
+            stage: Stage::Physics,
+            spatial: Spatial::new(),
+            solid: 0.0,
+            settle: 0.0,
+            rest: (distance, pitch),
+            on_object: false,
+            pair: None,
             blend: 0.0,
             sight: Sight::default(),
             mesh: face_edges(),
@@ -177,18 +203,72 @@ impl Core {
     /// Which optional detectors the camera process should run, and whether to send colour.
     pub fn wanted(&self) -> u8 {
         let o = &self.options;
-        let on = |bit, wanted| if self.vision && wanted { bit } else { 0 };
-        on(FACES, o.mesh) | on(OBJECTS, o.objects) | on(MOTION, o.motion) | if o.greyscale { 0 } else { COLOUR }
+        let on = |bit, wanted| if self.vision() && wanted { bit } else { 0 };
+        let look = if o.greyscale { 0 } else { COLOUR } | if o.mirrored { MIRRORED } else { 0 };
+        on(FACES, o.mesh) | on(OBJECTS, o.objects) | on(MOTION, o.motion) | look
     }
 
-    /// Steps through the physics scenes and then vision, as one loop.
+    pub fn vision(&self) -> bool {
+        self.stage == Stage::Vision
+    }
+
+    /// Changes mode, keeping the scene each mode was in.
     pub fn turn(&mut self, by: i32) {
-        let stops = Preset::ALL.len() as i32 + 1;
-        let here = if self.vision { stops - 1 } else { self.world.preset as i32 };
-        match Preset::ALL.get((here + by).rem_euclid(stops) as usize) {
-            Some(&p) => self.set_preset(p),
-            None => self.vision = true,
+        match (self.stage as i32 + by).rem_euclid(3) {
+            0 => self.set_preset(self.world.preset),
+            1 => self.stage = Stage::Vision,
+            _ => self.set_object(self.spatial.object),
         }
+    }
+
+    /// Changes scene within the mode.
+    pub fn step_scene(&mut self, by: i32) {
+        let next = |i: usize, n: usize| (i as i32 + by).rem_euclid(n as i32) as usize;
+        match self.stage {
+            Stage::Physics => self.set_preset(Preset::ALL[next(self.world.preset as usize, Preset::ALL.len())]),
+            Stage::Spatial => self.set_object(Object::ALL[next(self.spatial.object as usize, Object::ALL.len())]),
+            Stage::Vision => {}
+        }
+    }
+
+    pub fn pick_scene(&mut self, i: usize) {
+        match self.stage {
+            Stage::Physics => Preset::ALL.get(i).into_iter().for_each(|&p| self.set_preset(p)),
+            Stage::Spatial => Object::ALL.get(i).into_iter().for_each(|&o| self.set_object(o)),
+            Stage::Vision => {}
+        }
+    }
+
+    pub fn set_object(&mut self, object: Object) {
+        self.stage = Stage::Spatial;
+        self.spatial.show(object, self.view.yaw);
+        self.load(self.gpu.count);
+        (self.settle, self.rest) = (1.2, (4.6, 0.22));
+    }
+
+    pub fn reset(&mut self) {
+        match self.stage {
+            Stage::Physics => self.world.restart(self.world.preset),
+            Stage::Vision => {}
+            Stage::Spatial => {
+                if self.spatial.object == Object::System {
+                    self.spatial.reseed();
+                }
+                self.set_object(self.spatial.object);
+            }
+        }
+    }
+
+    /// Sends the current scene's particles to the GPU.
+    fn load(&mut self, n: u32) {
+        let home = match self.stage {
+            Stage::Spatial => {
+                let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                self.spatial.particles(n, since.expect("clock is after 1970").as_secs_f64())
+            }
+            _ => self.world.preset.particles(n),
+        };
+        self.gpu.set_home(&home);
     }
 
     pub fn notice(&mut self, now: f64, ms: f32, found: Found) {
@@ -213,17 +293,20 @@ impl Core {
     }
 
     pub fn set_preset(&mut self, preset: Preset) {
-        self.vision = false;
-        self.gpu.set_home(&preset.particles(self.gpu.count));
+        self.stage = Stage::Physics;
         self.world.restart(preset);
-        (self.view.distance, self.view.pitch) = preset.view();
+        self.load(self.gpu.count);
+        (self.settle, self.rest) = (1.2, preset.view());
     }
 
     pub fn set_particles(&mut self, n: u32) {
         let n = n.clamp(MIN_PARTICLES, MAX_PARTICLES);
         if n != self.gpu.count {
-            self.gpu.set_home(&self.world.preset.particles(n));
-            self.world.restart(self.world.preset);
+            self.load(n);
+            match self.stage {
+                Stage::Spatial => self.spatial.show(self.spatial.object, self.view.yaw),
+                _ => self.world.restart(self.world.preset),
+            }
         }
     }
 
@@ -247,14 +330,15 @@ impl Core {
         if !frame.pixels.is_empty() {
             self.gpu.set_picture(frame.size, &frame.pixels);
             self.picture_aspect = frame.size.0 as f32 / frame.size.1 as f32;
+            self.gestures.aspect = self.picture_aspect;
             self.stats.infer_ms = frame.infer_ms;
             self.stats.camera_fps = frame.camera_fps;
             self.stats.latency_ms = ((now - frame.captured) * 1000.0) as f32;
         }
         self.last_hands = now;
         match self.gestures.update(frame.captured, &frame.hands) {
-            Some(Event::Reset) if self.vision => {}
-            Some(Event::Reset) => self.world.restart(self.world.preset),
+            Some(Event::Reset) => self.reset(),
+            Some(Event::Flick) => self.step_scene(1),
             Some(Event::Swipe(by)) => self.turn(by),
             None => {}
         }
@@ -277,9 +361,24 @@ impl Core {
         }
         self.keep_pace(dt as f32);
         self.interact(dt as f32);
-        self.blend += (self.vision as u8 as f32 - self.blend) * (1.0 - (-dt as f32 / 0.18).exp());
+        self.blend += (self.vision() as u8 as f32 - self.blend) * (1.0 - (-dt as f32 / 0.18).exp());
         self.sight.glide(now, dt as f32, self.wanted());
-        let steps = if self.vision { vec![] } else { self.world.advance(dt) };
+        self.solid += ((self.stage == Stage::Spatial) as u8 as f32 - self.solid) * (1.0 - (-dt as f32 / 0.3).exp());
+        if self.settle > 0.0 {
+            self.settle -= dt as f32;
+            let ease = 1.0 - (-dt as f32 / 0.25).exp();
+            self.view.distance += (self.rest.0 - self.view.distance) * ease;
+            self.view.pitch += (self.rest.1 - self.view.pitch) * ease;
+        }
+        let steps = match self.stage {
+            Stage::Physics => self.world.advance(dt),
+            Stage::Vision => vec![],
+            Stage::Spatial => {
+                self.world.follow_hands(dt);
+                let held = self.pair.is_some() || self.drag.is_some() && self.on_object;
+                self.spatial.advance(dt, held, self.world.paused, &self.world.wells)
+            }
+        };
         let lines = self.lines();
 
         self.ctx.set_zoom_factor((at[3] as f32 / 1080.0).clamp(0.5, 3.0));
@@ -294,17 +393,31 @@ impl Core {
         let crowd = (262_144.0 / self.gpu.count as f32).powf(0.85) * (self.view.aspect / 1.25).min(1.0).powf(1.4);
         let cover = self.cover();
         let o = self.calibration.offset;
+        let spatial = self.stage == Stage::Spatial;
+        // planets pack the same light into little area; a wireframe keeps only a hint of surface
+        let object = match self.spatial.object {
+            Object::System => 0.032,
+            _ if self.spatial.wire => 0.03,
+            _ => 0.13,
+        };
         let scene = Scene {
             steps: &steps,
             camera: Camera {
-                matrix: self.view.matrix(),
+                matrix: if spatial { self.view.matrix() * self.spatial.model() } else { self.view.matrix() },
                 viewport: vec2(at[2] as f32, at[3] as f32),
-                lead: self.world.lead() as f32,
+                lead: if spatial { 0.0 } else { self.world.lead() as f32 },
                 streak: if self.world.paused || self.world.morphing() { 0.0 } else { dt.min(0.034) as f32 * 1.1 },
                 radius: (1.25 * scale).max(0.8),
-                gain: 0.17 * (1.0 - self.blend) * crowd * (1.0 - decay) / 0.1,
+                gain: (0.17 + (object - 0.17) * self.solid) * (1.0 - self.blend) * crowd * (1.0 - decay) / 0.1,
                 speed: if self.world.preset == Preset::FigureEight { 1.9 } else { 1.65 },
-                distance: self.view.eye().length(),
+                distance: if spatial {
+                    self.view.eye().distance(self.spatial.position)
+                } else {
+                    self.view.eye().length()
+                },
+                solid: self.solid,
+                size: self.object_size(),
+                pad: [0.0; 2],
             },
             post: Post {
                 picture: vec4(
@@ -359,7 +472,8 @@ impl Core {
     }
 
     fn interact(&mut self, dt: f32) {
-        let flat = self.world.preset.flat();
+        let spatial = self.stage == Stage::Spatial;
+        let flat = !spatial && self.world.preset.flat();
         for (side, shown) in self.shown.iter_mut().enumerate() {
             let hand = self.gestures.hand(side == 1);
             *shown = match (hand, *shown) {
@@ -373,11 +487,11 @@ impl Core {
                 (None, _) => None,
             };
         }
-        if self.vision {
+        if self.vision() {
             self.world.wanted.iter_mut().for_each(|w| w.strength = 0.0);
             self.world.wells = self.world.wanted;
             self.world.release();
-            (self.drag, self.zoom_from) = (None, None);
+            (self.drag, self.zoom_from, self.pair) = (None, None, None);
             return;
         }
         let mode = self.gestures.mode;
@@ -394,7 +508,12 @@ impl Core {
                 Pose::Palm => -0.6,
                 _ => 0.0,
             };
-            well.at = self.view.unproject(focus, flat);
+            // on an object, a hand works on the side it can see
+            let touch = if spatial { self.spatial.pick(&self.view, focus) } else { None };
+            well.at = match touch {
+                Some(p) => self.spatial.model().transform_point3(p),
+                None => self.view.unproject(focus, flat),
+            };
             well.strength = if busy { 0.0 } else { mu * self.options.strength };
         }
         for (side, well) in wanted.iter_mut().enumerate() {
@@ -403,6 +522,11 @@ impl Core {
             }
         }
         self.world.wanted = wanted;
+        if spatial {
+            self.world.release();
+            return self.hold(dt);
+        }
+        self.pair = None;
 
         let grabbing = match mode {
             Mode::Grab { right } => self.shown_hand(right).map(|(h, focus)| (focus, h.roll, h.visible)),
@@ -418,6 +542,7 @@ impl Core {
                 Some((before, roll_before)) if self.world.grabbed.is_none() => {
                     // nothing under the fingers: turn the view, by dragging or with the wrist
                     let turn = (roll - roll_before + TAU / 2.0).rem_euclid(TAU) - TAU / 2.0;
+                    self.settle = 0.0;
                     self.view.yaw -= (focus.x - before.x) * self.view.aspect * 1.2 + turn * 0.8;
                     self.view.pitch = (self.view.pitch - (focus.y - before.y) * 1.2).clamp(0.15, 1.5);
                 }
@@ -442,6 +567,124 @@ impl Core {
             self.view.distance = (from / s).clamp(1.2, 14.0);
         } else {
             self.zoom_from = None;
+        }
+    }
+
+    /// Radius of the object in the scene, for its shading.
+    fn object_size(&self) -> f32 {
+        let own = match self.spatial.object {
+            Object::System => 2.2,
+            Object::Klein | Object::Trefoil => 1.3,
+            _ => 1.0,
+        };
+        own * self.spatial.scale
+    }
+
+    /// Spatial mode: one pinch spins the object or, beside it, the view. Two pinches carry, turn
+    /// and scale it, as two fingers do on a touch screen.
+    fn hold(&mut self, dt: f32) {
+        self.zoom_from = None;
+        let wide = vec2(self.view.aspect, 1.0);
+        let [right, up, forward] = self.view.axes();
+        let s = &self.spatial;
+        let radius = s.scale / (self.view.eye().distance(s.position) * HALF_FOV_TAN);
+        let turn_between = |a: f32, b: f32| (b - a + TAU / 2.0).rem_euclid(TAU) - TAU / 2.0;
+        match self.gestures.mode {
+            Mode::Scale(_) => {
+                self.drag = None;
+                let (Some((_, a)), Some((_, b))) = (self.shown_hand(false), self.shown_hand(true)) else { return };
+                let (middle, apart) = ((a + b) / 2.0, (b - a) * wide);
+                if let Some((middle_before, before)) = self.pair {
+                    let bigger = apart.length().max(0.02) / before.length().max(0.02);
+                    let moved = self.view.unproject(middle, false) - self.view.unproject(middle_before, false);
+                    let turned = turn_between(before.to_angle(), apart.to_angle());
+                    let s = &mut self.spatial;
+                    s.scale = (s.scale * bigger).clamp(0.25, 4.0);
+                    s.position = (s.position + moved).clamp_length_max(3.0);
+                    s.rotation = Quat::from_axis_angle(-forward, turned) * s.rotation;
+                    s.spin = Vec3::ZERO;
+                }
+                self.pair = Some((middle, apart));
+            }
+            Mode::Grab { right: side } => {
+                self.pair = None;
+                let Some((hand, focus)) = self.shown_hand(side) else { return };
+                match self.drag {
+                    None => {
+                        let gap = ((focus - self.project(self.spatial.position)) * wide).length();
+                        self.on_object = gap < (radius * 1.25).max(0.15);
+                        self.spatial.spin *= if self.on_object { 0.0 } else { 1.0 };
+                    }
+                    // a hand lost in mid-throw keeps the spin it had
+                    Some(_) if !hand.visible => return,
+                    Some((before, roll_before)) => {
+                        let d = (focus - before) * wide;
+                        let roll = turn_between(roll_before, hand.roll);
+                        if self.on_object {
+                            // the point under the fingers follows them; the wrist turns it like a dial
+                            let turn = (up * d.x - right * d.y) / radius.max(0.2) + forward * roll;
+                            let s = &mut self.spatial;
+                            s.rotation = Quat::from_scaled_axis(turn) * s.rotation;
+                            let speed = (turn / dt.max(1e-3)).clamp_length_max(8.0);
+                            s.spin = s.spin.lerp(speed, 1.0 - (-dt / 0.06).exp());
+                        } else {
+                            self.settle = 0.0;
+                            self.view.yaw -= d.x * 1.2;
+                            self.view.pitch = (self.view.pitch - d.y * 1.2).clamp(-1.4, 1.4);
+                        }
+                    }
+                }
+                self.drag = Some((focus, hand.roll));
+            }
+            _ => (self.drag, self.pair) = (None, None),
+        }
+    }
+
+    /// The object's own lines, a floor grid and the object's axes.
+    fn spatial_lines(&self, add: &mut dyn FnMut(Vec2, Vec2, Vec4, f32)) {
+        let s = &self.spatial;
+        let camera = self.view.matrix();
+        let mut draw = |m: &glam::Mat4, a: Vec3, b: Vec3, width: f32, color: &dyn Fn(f32) -> Vec4| {
+            let (a, b) = (*m * a.extend(1.0), *m * b.extend(1.0));
+            if a.w > 0.1 && b.w > 0.1 {
+                add(a.truncate().truncate() / a.w, b.truncate().truncate() / b.w, color((a.w + b.w) / 2.0), width);
+            }
+        };
+        let shown = self.solid;
+        if s.grid {
+            let floor = -1.55;
+            for i in -10..=10 {
+                for k in -10..10 {
+                    let (x, z0, z1) = (i as f32 * 0.4, k as f32 * 0.4, (k + 1) as f32 * 0.4);
+                    let far = vec2(x, (z0 + z1) / 2.0).length() / 4.0;
+                    let color = SILVER * 0.11 * (1.0 - far * far).max(0.0) * shown;
+                    if color.w > 0.002 {
+                        draw(&camera, Vec3::new(x, floor, z0), Vec3::new(x, floor, z1), 0.8, &|_| color);
+                        draw(&camera, Vec3::new(z0, floor, x), Vec3::new(z1, floor, x), 0.8, &|_| color);
+                    }
+                }
+            }
+        }
+        let model = camera * s.model();
+        let (middle, size) = (self.view.eye().distance(s.position), self.object_size());
+        let depth = |w: f32| {
+            let t = ((middle + size - w) / (1.6 * size)).clamp(0.0, 1.0);
+            0.10 + 0.90 * t * t * (3.0 - 2.0 * t)
+        };
+        if s.grid {
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                draw(&model, axis * -1.4, axis * 1.4, 0.8, &|_| SILVER * 0.12 * shown);
+                draw(&model, axis * 1.34, axis * 1.4, 2.6, &|_| CYAN * 0.6 * shown);
+            }
+        }
+        for line in s.strokes.iter().filter(|l| l.always || s.wire) {
+            let tint = match (line.always, s.object) {
+                (true, Object::System) => SILVER * 0.16,
+                (true, _) => CYAN * 0.42,
+                (false, Object::Earth) => SILVER * 0.16,
+                (false, _) => SILVER.lerp(CYAN, 0.5) * 0.25,
+            };
+            draw(&model, line.a, line.b, 1.0, &|w| tint * depth(w) * shown);
         }
     }
 
@@ -500,10 +743,13 @@ impl Core {
             (0..n).for_each(|i| add(at(i), at(i + 1), color, width));
         };
 
-        if self.vision {
+        if self.vision() {
             self.vision_lines(&mut add);
         }
-        if self.options.vectors && !self.vision {
+        if self.stage == Stage::Spatial {
+            self.spatial_lines(&mut add);
+        }
+        if self.options.vectors && self.stage == Stage::Physics {
             let (nx, ny) = ((22.0 * self.view.aspect.sqrt()) as i32, 15);
             for (ix, iy) in (0..nx).flat_map(|x| (0..ny).map(move |y| (x, y))) {
                 let p = vec2((ix as f32 + 0.5) / nx as f32, (iy as f32 + 0.5) / ny as f32) * 2.0 - 1.0;
@@ -519,7 +765,7 @@ impl Core {
                 add(tip - (tip - p) * 0.12, tip, CYAN.truncate().extend(glow * 2.0), 2.0);
             }
         }
-        for i in 0..if self.vision { 0 } else { self.world.bodies.len() } {
+        for i in 0..if self.stage != Stage::Physics { 0 } else { self.world.bodies.len() } {
             let c = self.project(self.world.body(i));
             let held = self.world.grabbed == Some(i);
             let r = 0.018 + 0.022 * (self.world.bodies.mu[i] as f32).cbrt() + if held { 0.012 } else { 0.0 };
@@ -531,7 +777,7 @@ impl Core {
             }
         }
         for right in [false, true] {
-            if self.vision && !self.options.skeleton {
+            if self.vision() && !self.options.skeleton {
                 break;
             }
             let Some((hand, focus)) = self.shown_hand(right) else { continue };
@@ -557,7 +803,7 @@ impl Core {
                 ring(&mut add, focus, 0.022, 1.0, CYAN, 1.4);
             }
         }
-        if self.vision {
+        if self.vision() {
             return out;
         }
         if let (Mode::Reset(p), Some((_, a)), Some((_, b))) =
@@ -579,7 +825,7 @@ impl Core {
     pub fn pointed(&self) -> Option<usize> {
         let tip = [false, true].into_iter().filter_map(|r| self.shown_hand(r)).find(|h| h.0.pose == Pose::Point)?;
         let p = self.to_picture(tip.1);
-        let area = |o: &Object| (o.max - o.min).element_product();
+        let area = |o: &Seen| (o.max - o.min).element_product();
         (0..self.sight.objects.len())
             .filter(|&i| {
                 let o = &self.sight.objects[i];
@@ -681,7 +927,7 @@ fn shared(a: Area, b: Area) -> f32 {
 }
 
 /// Intersection over union: 1 for the same box, 0 for separate ones.
-fn overlap(a: &Object, b: &Object) -> f32 {
+fn overlap(a: &Seen, b: &Seen) -> f32 {
     let (a, b) = ((a.min, a.max), (b.min, b.max));
     let both = shared(a, b);
     both / (size(a) + size(b) - both).max(1e-9)
@@ -689,7 +935,7 @@ fn overlap(a: &Object, b: &Object) -> f32 {
 
 impl Sight {
     /// The detector guesses on every frame. Only objects it keeps finding in the same place count.
-    fn confirm(&mut self, mut seen: Vec<Object>, hands: &[Area], sure: f32) {
+    fn confirm(&mut self, mut seen: Vec<Seen>, hands: &[Area], sure: f32) {
         // It takes a hand near the camera for a person, sometimes at 0.9. The hand tracker knows better.
         seen.retain(|o| {
             let area = (o.min, o.max);
@@ -698,7 +944,7 @@ impl Sight {
         for s in &mut self.suspects {
             // an object already on screen may be a little less certain, so it does not flicker
             let enough = if s.hits >= HITS { sure - 0.15 } else { sure };
-            let same = |o: &Object| o.name == s.object.name && o.score >= enough && overlap(o, &s.object) > 0.3;
+            let same = |o: &Seen| o.name == s.object.name && o.score >= enough && overlap(o, &s.object) > 0.3;
             if let Some(i) = seen.iter().position(same) {
                 s.object = seen.swap_remove(i);
                 (s.hits, s.misses) = (s.hits + 1, 0);
@@ -750,7 +996,7 @@ impl Sight {
         let old = std::mem::take(&mut self.objects);
         self.objects = self.targets.1.clone();
         for o in &mut self.objects {
-            let middle = |o: &Object| (o.min + o.max) / 2.0;
+            let middle = |o: &Seen| (o.min + o.max) / 2.0;
             if let Some(from) = old.iter().find(|f| f.name == o.name && near(middle(f), middle(o))) {
                 (o.min, o.max) = (from.min.lerp(o.min, ease(0.06)), from.max.lerp(o.max, ease(0.06)));
             }
@@ -777,7 +1023,7 @@ mod tests {
     #[test]
     fn objects_must_be_seen_repeatedly() {
         let thing =
-            |name: &str, score, x: f32| Object { name: name.into(), score, min: vec2(x, 0.2), max: vec2(x + 0.2, 0.6) };
+            |name: &str, score, x: f32| Seen { name: name.into(), score, min: vec2(x, 0.2), max: vec2(x + 0.2, 0.6) };
         let names = |s: &Sight| s.targets.1.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
         let mut s = Sight::default();
         for i in 0..20 {
@@ -788,7 +1034,7 @@ mod tests {
             }
             seen.push(thing("person", 0.93, 0.4));
             s.confirm(seen, &[(vec2(0.42, 0.25), vec2(0.58, 0.55))], 0.6);
-            assert_eq!(names(&s), if i < 3 { vec![] } else { vec!["cup"] }, "after {i}");
+            assert_eq!(names(&s), if i < 2 { vec![] } else { vec!["cup"] }, "after {i}");
         }
         s.confirm(vec![thing("cup", 0.5, 0.1)], &[], 0.6);
         s.confirm(vec![], &[], 0.6);
@@ -801,7 +1047,7 @@ mod tests {
 
     #[test]
     fn outlines_glide_and_are_forgotten() {
-        let cup = |x: f32| Object { name: "cup".into(), score: 0.9, min: vec2(x, 0.2), max: vec2(x + 0.1, 0.4) };
+        let cup = |x: f32| Seen { name: "cup".into(), score: 0.9, min: vec2(x, 0.2), max: vec2(x + 0.1, 0.4) };
         let mut s = Sight { targets: (vec![], vec![cup(0.2)]), heard: [0.0, 1.0, 0.0], ..Default::default() };
         s.glide(1.0, 0.016, OBJECTS);
         s.targets.1 = vec![cup(0.25)];
@@ -838,12 +1084,13 @@ mod tests {
         let view = texture.create_view(&Default::default());
         let mut core = Core::new(device, queue, format, MIN_PARTICLES, 0.0);
         let (mut t, dt) = (0.0, 1.0 / 60.0);
-        // `aim` is the screen point the fingertips should be at, or None for no hand
-        let mut run = |core: &mut Core, seconds: f64, aim: &dyn Fn(&Core, f32) -> Option<Vec2>| {
+        // `aim` gives the screen points of the pinching fingertips, right hand first
+        let mut run = |core: &mut Core, seconds: f64, aim: &dyn Fn(&Core, f32) -> Vec<Vec2>| {
             for i in 0..(seconds / dt) as u32 {
                 t += dt;
-                let hands = aim(core, (i as f64 * dt / seconds) as f32).map(|p| {
-                    let mut h = posed(Pose::Pinch, true, Vec2::ZERO, 0.2, 16.0 / 9.0);
+                let aims = aim(core, (i as f64 * dt / seconds) as f32);
+                let hands = aims.into_iter().enumerate().map(|(i, p)| {
+                    let mut h = posed(Pose::Pinch, i == 0, Vec2::ZERO, 0.2, 16.0 / 9.0);
                     let tips = (h.image[4] + h.image[8]) / 2.0;
                     let shift = core.to_picture(p).extend(0.0) - tips;
                     h.image.iter_mut().for_each(|q| *q += shift);
@@ -853,7 +1100,7 @@ mod tests {
                     captured: t,
                     infer_ms: 0.0,
                     camera_fps: 0.0,
-                    hands: hands.into_iter().collect(),
+                    hands: hands.collect(),
                     size: (0, 0),
                     pixels: vec![],
                 };
@@ -861,27 +1108,52 @@ mod tests {
                 core.frame(t, dt, (320, 180), &view, egui::RawInput::default());
             }
         };
-        run(&mut core, 1.5, &|_, _| None);
-        run(&mut core, 0.3, &|c, _| Some(c.project(c.world.body(2))));
+        run(&mut core, 1.5, &|_, _| vec![]);
+        run(&mut core, 0.3, &|c, _| vec![c.project(c.world.body(2))]);
         assert_eq!(core.world.grabbed, Some(2));
-        run(&mut core, 0.5, &|_, u| Some(vec2(0.1 + 0.4 * u, -0.2)));
+        run(&mut core, 0.5, &|_, u| vec![vec2(0.1 + 0.4 * u, -0.2)]);
         assert!((core.project(core.world.body(2)) - vec2(0.5, -0.2)).length() < 0.2);
-        run(&mut core, 0.5, &|_, _| None);
+        run(&mut core, 0.5, &|_, _| vec![]);
         assert_eq!(core.world.grabbed, None);
         assert!(core.world.bodies.vel[2].norm() > 0.1, "it was let go while moving");
 
         let yaw = core.view.yaw;
-        run(&mut core, 0.5, &|_, u| Some(vec2(-0.9 + 0.3 * u, 0.9)));
+        run(&mut core, 0.5, &|_, u| vec![vec2(-0.9 + 0.3 * u, 0.9)]);
         assert_eq!(core.world.grabbed, None);
         assert!(core.view.yaw < yaw - 0.2, "{yaw} -> {}", core.view.yaw);
 
-        // four swipes visit every scene and vision once, and detectors run only in vision
-        let mut stops = Vec::new();
-        for _ in 0..4 {
+        // the point of the globe under the fingers follows them, and a throw leaves it spinning
+        core.set_object(Object::Earth);
+        run(&mut core, 2.0, &|_, _| vec![]);
+        run(&mut core, 0.4, &|_, _| vec![vec2(-0.12, 0.0)]);
+        let held = core.spatial.pick(&core.view, vec2(-0.12, 0.0)).unwrap();
+        run(&mut core, 0.3, &|_, u| vec![vec2(-0.12 + 0.24 * u, 0.0)]);
+        let spin = core.spatial.spin;
+        run(&mut core, 0.3, &|_, _| vec![vec2(0.12, 0.0)]);
+        let now = core.spatial.pick(&core.view, vec2(0.12, 0.0)).unwrap();
+        assert!(held.angle_between(now) < 0.15, "{held} {now}");
+        assert!(spin.y > 0.8, "{spin}");
+
+        // two hands: further apart is larger, higher is higher, and a slope turns it
+        run(&mut core, 0.4, &|_, _| vec![]);
+        run(&mut core, 0.4, &|_, _| vec![vec2(0.2, -0.2), vec2(-0.2, -0.2)]);
+        let (scale, up) = (core.spatial.scale, core.spatial.rotation * Vec3::Y);
+        run(&mut core, 0.6, &|_, u| vec![vec2(0.2 + 0.2 * u, -0.2 + 0.4 * u), vec2(-0.2 - 0.2 * u, -0.2)]);
+        assert!((1.7..2.4).contains(&(core.spatial.scale / scale)), "{}", core.spatial.scale);
+        assert!(core.spatial.position.y > 0.1, "{}", core.spatial.position);
+        // the right side went up, so the top leans to the left
+        let lean = (core.spatial.rotation * Vec3::Y - up).dot(core.view.axes()[0]);
+        assert!(lean < -0.1, "{lean}");
+        core.reset();
+        assert_eq!((core.spatial.scale, core.spatial.position), (1.0, Vec3::ZERO));
+        core.set_preset(Preset::Orbit);
+
+        // swipes go round the modes and come back to the same scene; detectors run only in vision
+        let stops = [1, 2, 3].map(|_| {
             core.turn(1);
-            stops.push((core.vision, core.wanted() != 0));
-        }
-        assert_eq!(stops, [(false, false), (false, false), (true, true), (false, false)]);
+            (core.stage, core.wanted() != 0)
+        });
+        assert_eq!(stops, [(Stage::Vision, true), (Stage::Spatial, false), (Stage::Physics, false)]);
         assert_eq!(core.world.preset, Preset::Orbit);
     }
 }

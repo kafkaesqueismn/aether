@@ -4,7 +4,7 @@ Bend a quarter of a million particles with your hands. A webcam tracks them, the
 
 ![A fist pulling a tidal stream out of the disc](docs/orbital.jpg)
 
-**Status:** the Physics and Vision modes work. The Spatial mode is not built yet.
+**Status:** the Physics, Vision and Spatial modes work. Polish and an outside review are still to come.
 
 ## Run
 
@@ -24,16 +24,19 @@ Needs Rust, `uv`, a Vulkan GPU, and [Kepler](https://github.com/kafkaesqueismn/k
 | pinch on empty space | turn the view, by dragging or twisting the wrist |
 | two pinches | zoom |
 | point | read the field strength at the fingertip |
-| fast sideways swipe | next scene; vision comes after the third |
+| fast sideways swipe | next mode: physics, vision, spatial |
+| open palm thrown upwards | next scene in this mode |
 | two open palms, held | reset |
 
 | key | | key | |
 |---|---|---|---|
 | `X` | camera off and on | `C` | showcase: no interface, stronger effects |
-| `1` `2` `3` `4` | scene, vision | `V` | 9:16 frame |
+| `M` `1`-`5` | next mode, scene in this mode | `V` | 9:16 frame |
 | `R` `Space` | reset, pause | `F` | field vectors, or motion in vision |
 | `+` `-` | particle count | `B` `G` `H` | camera picture, greyscale or colour, interface |
 | `Tab` | tuning panel | `F11` `Esc` | fullscreen, quit |
+| `W` | wireframe objects | `N` | grid and axes |
+| `L` | swap left and right, for a camera that mirrors its own picture | | |
 
 Without a camera: left mouse button is a fist, right is a palm, middle is a pinch.
 
@@ -41,18 +44,37 @@ Without a camera: left mouse button is a fist, right is a palm, middle is a pinc
 
 Your camera picture with what the computer finds in it: face mesh, hand skeletons, objects with confidence scores, optical flow, outlines and coordinates. Point at an object to highlight it. `Tab` switches each layer on or off and sets how sure it must be about objects. Faces are outlined only: nothing identifies or remembers a person.
 
-Detectors guess, so guesses are filtered. An object must be found four times in a row in the same place, a hand near the camera is not a person, and motion counts only where the picture changed by more than its noise. In a dark, grainy picture that hides some real motion.
+Detectors guess, so guesses are filtered. An object must be found three times in a row in the same place, a hand near the camera is not a person, and motion counts only where the picture changed by more than its noise. In a dark, grainy picture that hides some real motion.
+
+Objects come from D-FINE, which knows 365 kinds of thing but not hairbrushes or combs and calls them remotes or spoons. So CLIP takes a second look at up to two small things a frame and names those. On 14 photos with a phone in them the phone was found with enough confidence in 12, against 5 for the model used before. Of about eight clear hairbrush photos, 3 were named. In 300 photos of people without one, it never claimed to see one.
 
 Each detector has its own thread and skips frames it cannot keep up with. Measured on a Ryzen 5 5500 with a 720p, 30 fps test video, without the renderer:
 
 | | results per second | time each |
 |---|---|---|
-| hands | 29.2 | 29.3 ms |
-| faces | 29.8 | 21.6 ms |
-| objects | 19.0 | 52.5 ms |
-| motion | 29.7 | 6.7 ms |
+| hands | 29.7 | 27.7 ms |
+| faces | 29.7 | 20.6 ms |
+| objects | 4.2 | 230.9 ms |
+| motion | 29.8 | 6.6 ms |
 
-Together they use about 5 CPU cores, against 2 in physics mode, where only hands run.
+Together they use about 5.6 CPU cores, against 2 in physics mode, where only hands run.
+
+## Spatial mode
+
+![The Earth made of particles](docs/earth.jpg)
+
+The same particles form objects you can hold: the Earth, an invented planetary system, a Klein bottle, a trefoil knot and an icosahedron. Changing scene makes the particles flow from one into the next.
+
+| hand | effect |
+|---|---|
+| pinch on the object | spin it, or twist the wrist to turn it like a dial; let go to throw it |
+| pinch beside it | turn the view |
+| two pinches | move, turn and scale it, like two fingers on a touch screen |
+| fist, open palm | tear it or push it in; it heals |
+| point | latitude and longitude on the Earth, coordinates on the others |
+| two open palms, held | put it back; the planetary system becomes a new one |
+
+Coastlines are real, and the bright side of the Earth is where the sun is now, to about four degrees. The planets are invented, but their speeds follow Kepler's third law.
 
 ## How it works
 
@@ -60,6 +82,7 @@ Together they use about 5 CPU cores, against 2 in physics mode, where only hands
               MediaPipe, own process       newest only   one mode     mapping    Kepler      compute, draw
 
 - **Vision is a separate Python process.** MediaPipe has no Rust API. A slow or crashed camera cannot stall drawing. Both ends keep only the newest frame, so delay does not build up.
+- **Gesture thresholds** come from 780 HaGRID photos: 360 to choose them and 420 others to check. On those 420: open palm 66 of 66, pointing 64 of 68, fist 58 of 64, pinch 59 of 68.
 - **Gestures** use finger straightness (knuckle-to-tip distance over bone length) from 3D landmarks, so hand rotation and distance do not matter. A One Euro filter removes jitter. A pose needs time and confidence to start and lower confidence to stop, and one state machine decides between the hands.
 - **Kepler** integrates the few massive bodies in `f64`. The GPU treats particles as massless tracers in their field.
 
@@ -72,6 +95,8 @@ Each particle feels every body and hand, with softening `e` to keep close passes
 A palm is a negative `mu`. Steps are drift-kick-drift leapfrog, second order and symplectic, at a fixed 1/240 s. Kepler advances the bodies half a step before each force evaluation and half a step after, so both sides agree on the time. Below 30 fps time slows down instead of the step growing.
 
 The scenes: a disc on circular orbits with two companions, the figure-eight three-body orbit inside a disc, and shells of randomly tilted circular orbits in a harmonic trap, which keep their shape until you touch them.
+
+In spatial mode each particle hangs on a damped spring to its place on the object, `a = 30 (home - x) - 7 v`, plus the pull of the hands. It is slightly underdamped, so a torn object overshoots a little and closes in about a second. Points are spread evenly over the curved surfaces by accepting each in proportion to the area it stands for.
 
 `cargo test` runs the real shader and checks its order of convergence, energy and angular momentum on an eccentric orbit, and agreement with the CPU field. `.venv/bin/python tests/motion_test.py` checks for motion that is not there. Gesture tests use landmarks from real photos.
 
@@ -91,6 +116,8 @@ The scenes: a disc on circular orbits with two companions, the figure-eight thre
 
 Drawing dominates at high counts, and the cost depends on how much of the screen the streaks cover. Hand tracking took about 28 ms a frame on the CPU, on test video.
 
+The Earth at 1920x1080 (`--bench --spatial 1`): 2.42 ms median and 3.97 ms p99 with 262,144 particles, 10.58 and 16.47 ms with 2,097,152. Changing scene builds the new object on the CPU first, a short hitch that grows with the particle count.
+
 ## Privacy
 
 Everything runs locally. Pictures and landmarks travel over a pipe between two processes, never a socket, and are never saved. `X` kills the camera process. The dot at the bottom right shows the camera state in every mode.
@@ -99,12 +126,12 @@ Everything runs locally. Pictures and landmarks travel over a pipe between two p
 
 - Particles do not attract each other, and hands do not pull the ringed bodies: pinch those instead.
 - Bodies do not collide.
-- The pinch threshold has not been measured on photos of real pinches. Adjust it in `gesture.rs`.
+- From some angles a relaxed hand looks like a pinch: 8 of 116 photos of hands doing nothing in particular.
 - "Frame age" starts when the picture reaches the program. Camera exposure and the display add more.
 - Tuning is not saved between runs.
-- Object detection uses a small, fast model (EfficientDet-Lite0) that knows 80 everyday things and still makes mistakes.
+- Object detection still makes mistakes, and hairbrushes and combs are hit and miss.
 - MediaPipe is pinned to 0.10.35: version 1.5.0 was killed while loading the model on the development machine, cause unknown.
 
 ## Credits
 
-Written by Claude (Anthropic). Models and face mesh layout: MediaPipe (Apache 2.0). Test landmarks come from MediaPipe's sample photos. Font: JetBrains Mono (OFL), Nerd Fonts build.
+Map data: [Natural Earth](https://www.naturalearthdata.com), public domain. Written by Claude (Anthropic). Hand and face models and face mesh layout: MediaPipe (Apache 2.0). Objects: D-FINE (Apache 2.0) and OpenAI CLIP (MIT). Test landmarks come from MediaPipe's sample photos. Font: JetBrains Mono (OFL), Nerd Fonts build.

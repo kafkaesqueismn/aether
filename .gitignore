@@ -2,5 +2,6 @@
 /.venv
 /assets/*.task
 /assets/*.tflite
+/assets/*.onnx
 /out
 __pycache__
